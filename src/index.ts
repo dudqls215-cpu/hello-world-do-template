@@ -1,5 +1,7 @@
 // @ts-nocheck
-// 픽셀 RPG 방 서버 v10 — Cloudflare Workers + Durable Objects (무료 플랜)
+// 픽셀 RPG 방 서버 v11 — Cloudflare Workers + Durable Objects (무료 플랜)
+// (v11) 월드 보스 채널 wb-1…9: 보스 체력(부위 4·핵)·분노 재생·기여도 순위를 서버가 센다. 시간표(12:30·20:30 한국 시간 [임시]) 동안만 열린다, 30분. 로비에 소환 10분 전·시작 알림.
+//      같은 때 남은 일 정리: 로비 장소 이름에 숫자 허용(ice5-1 등), 레벨 표시 999까지, 아레나(1:1) 레이드 방.
 // (v10) 관리자: https://<서버 주소>/admin 을 열면 관리자 화면. 관리자 키(Cloudflare 비밀 값 ADMIN_KEY)를 넣고
 //      · 아이디 목록 보기 (아이디 · 마지막 저장 시각 · 로그인된 기기 수)
 //      · 임시 비밀번호 발급 — 비밀번호를 잊은 플레이어용. 그 계정에 로그인돼 있던 기기는 모두 로그아웃되고, 캐릭터 저장은 그대로 남는다.
@@ -33,6 +35,16 @@ const RAID_CAP = 4; // (v7) 보스 레이드 방의 인원
 const RAID = /^[a-z0-9]{4,8}$/; // (v7) 레이드 방 번호
 const CAP = 12; // 방 하나에 들어갈 수 있는 사람 수. 꽉 차면 닫힘 코드 4001 로 돌려보내고, 게임이 다음 방을 찾는다
 const LOBBY_CAP = 400; // 로비에 동시에 접속할 수 있는 사람 수
+// (v11) 월드 보스: wss://<서버 주소>/ws/wb-1 … wb-9 (채널마다 보스 하나, 12명). 보스 체력은 서버가 센다. 아래 [임시] 값은 여기서만 바꾸면 된다
+const WB_TIMES = [[12, 30], [20, 30]]; // [임시] 소환 시각(한국 시간 시·분)
+const WB_LEN = 30 * 60000; // 제한 시간 30분 (12-10 사용자)
+const WB_NOTE = 10 * 60000; // [임시] 소환 10분 전에 로비 모두에게 알림
+const WB_PART = [8000000, 8000000, 8000000, 8000000]; // [임시] 부위 체력: 0 왼팔 방패 · 1 오른팔 대검 · 2 촛대 왕관 · 3 등 사슬
+const WB_CORE = 40000000; // [임시] 핵(본체) 체력 — 부위가 하나라도 살아 있으면 피해 0
+const WB_RAGE = 0.3; // [임시] 핵 체력이 이 비율 아래면 분노
+const WB_REGEN = 20000; // [임시] 분노 중 이만큼(ms)마다 부서진 부위 하나가 체력 절반으로 되살아남
+const WB_HITMAX = 3000000; // [임시] 메시지 하나의 최대 피해 (이보다 크면 잘라 셈)
+const WB_CAPX = 16; // 이미 싸운 사람(피해 기록 있음)이 죽고 다시 들어올 때는 12명이 차 있어도 여기까지 받아 준다
 const MAX_LEN = 160; // 받는 메시지의 최대 길이(글자)
 const STALE = 30000; // (v5) 방: 이만큼(ms) 소식이 없으면 유령으로 보고 닫는다 (게임은 6초마다 상태를 다시 보낸다)
 const LOBBY_STALE = 70000; // (v5) 로비: 게임이 25초마다 "p" 를 보낸다
@@ -44,7 +56,7 @@ const PLACE = "apac-ne"; // (v6.2) 새 방을 둘 곳: 동북아시아(일본·�
 const CLASS = /^[a-z]{2}$/; // 직업 이름은 영문 소문자 두 글자면 받는다. 어떤 직업이 있는지는 게임이 안다 — 직업이 늘어도 서버를 바꿀 필요가 없다
 const CODE = /^[a-z0-9]{8}$/; // (v4) 사람 번호: 게임이 기기마다 한 번 만든 영문 소문자·숫자 8자
 const NAME = /^[가-힣a-zA-Z0-9]{1,12}$/; // (v4) 닉네임: 한글·영문·숫자 12자까지
-const WHERE = /^[a-z]{1,8}-[1-9]$/; // (v4) 어디 있는지: 장소 이름-방 번호 (예: lab-3)
+const WHERE = /^[a-z0-9]{1,8}-[1-9]$/; // (v4) 어디 있는지: 장소 이름-방 번호 (예: lab-3)
 const ACCT_ID = /^[a-z0-9]{4,12}$/; // (v9) 계정 아이디
 const ACCT_MAX = 60000; // (v9) 저장 한 덩어리의 최대 길이(글자)
 const ADMIN_FAILS = 5; // (v10) 관리자 키를 이만큼 틀리면
@@ -119,6 +131,26 @@ function cleanName(m) {
 	if (!m || typeof m !== "object" || m.t !== "n") return null;
 	if (typeof m.u !== "string" || !CODE.test(m.u) || typeof m.n !== "string" || !NAME.test(m.n)) return null;
 	return { u: m.u, n: m.n };
+}
+
+// (v11) 월드 보스 시간표: 지금 싸우는 중이면 { T: 시작 시각, on: 1 }, 아니면 { T: 다음 시작 시각, on: 0 } (ms, 한국 시간 = UTC+9)
+function wbWin(now) {
+	const k = new Date(now + 9 * 3600000);
+	const list = [];
+	for (const dd of [-1, 0, 1]) for (const [h, mi] of WB_TIMES) list.push(Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), k.getUTCDate() + dd, h - 9, mi));
+	list.sort((a, b) => a - b);
+	for (const T of list) if (now >= T && now < T + WB_LEN) return { T, on: 1 };
+	for (const T of list) if (T > now) return { T, on: 0 };
+	return { T: list[list.length - 1], on: 0 };
+}
+
+// (v11) 기여도 등급 [임시]: 이겼을 때 1등 또는 전체 피해의 15% 이상 S · 7% A · 2% B · 조금이라도 때렸으면 C. 실패면 모두 F
+function wbGrade(win, rank, share) {
+	if (!win) return "F";
+	if (rank === 1 || share >= 0.15) return "S";
+	if (share >= 0.07) return "A";
+	if (share >= 0.02) return "B";
+	return "C";
 }
 
 export class MyDurableObject extends DurableObject {
@@ -254,21 +286,29 @@ export class MyDurableObject extends DurableObject {
 			}
 			return new Response("room colo=" + colo, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
 		}
-		const path = new URL(request.url).pathname, lobby = path === "/ws/lobby", raid = path.startsWith("/ws/raid-");
+		const url0 = new URL(request.url), path = url0.pathname, lobby = path === "/ws/lobby", raid = path.startsWith("/ws/raid-"), wb = path.startsWith("/ws/wb-");
 		const pair = new WebSocketPair();
 		const client = pair[0], server = pair[1];
 		this.sweep(true); // (v5) 들어오기 전에 유령부터 정리 — 새 사람이 받는 명단에 유령이 없게
 		const here = this.ctx.getWebSockets().filter((o) => !this.gone.has(o));
-		if (here.length >= (lobby ? LOBBY_CAP : raid ? RAID_CAP : CAP)) {
+		const wu = wb && CODE.test(url0.searchParams.get("u") || "") ? url0.searchParams.get("u") : null; // (v11) 월드 보스: 내 번호(다시 들어올 때 자리 보장)
+		if (wb) {
+			await this.wbLoad();
+			if (!this.kind) { this.kind = "wb"; await this.ctx.storage.put("kind", "wb"); }
+		}
+		if (lobby && !this.kind) { this.kind = "lobby"; await this.ctx.storage.put("kind", "lobby"); await this.wbNoteAlarm(); }
+		const back = wb && wu && this.wb && this.wb.d[wu] && here.length < WB_CAPX; // (v11) 이미 싸운 사람은 꽉 차도 들어온다
+		if (here.length >= (lobby ? LOBBY_CAP : raid ? RAID_CAP : CAP) && !back) {
 			server.accept();
 			server.close(4001, "full");
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		this.ctx.acceptWebSocket(server); // 쉬는 동안에는 요금이 붙지 않는 방식(Hibernation)
 		const id = 1 + Math.floor(Math.random() * 2147483646);
-		server.serializeAttachment({ id, s: null, w: 0, n: 0, lobby, u: null, nm: null, c: null, l: 0, at: null, lt: Date.now() });
+		server.serializeAttachment({ id, s: null, w: 0, n: 0, lobby, wb: wb ? 1 : 0, u: wu, nm: null, c: null, l: 0, at: null, lt: Date.now() });
 		if (lobby) {
-			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9 }));
+			const ww = wbWin(Date.now());
+			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN] })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이]
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const who = [];
@@ -277,6 +317,7 @@ export class MyDurableObject extends DurableObject {
 			if (a && a.s && !a.lobby) who.push(a.u ? [a.id, a.s, a.nm, a.u] : [a.id, a.s]);
 		}
 		server.send(JSON.stringify({ t: "hi", id, cap: raid ? RAID_CAP : CAP, who, v: 9 }));
+		if (wb) { this.wbTick(); try { server.send(this.wbState()); } catch (e) { /* closing */ } const r = this.wbResultFor(wu); if (r) try { server.send(r); } catch (e) { /* closing */ } }
 		return new Response(null, { status: 101, webSocket: client });
 	}
 
@@ -315,6 +356,11 @@ export class MyDurableObject extends DurableObject {
 			this.lobbyMessage(ws, at, m);
 			return;
 		}
+		if (at.wb && m && typeof m === "object" && m.t === "wh") { // (v11) 월드 보스 피해
+			await this.wbLoad();
+			this.wbHit(ws, at, m);
+			return;
+		}
 		const ch = cleanChat(m);
 		if (ch) { // (v6) 채팅: 너무 잦으면 버린다
 			const now = Date.now();
@@ -351,7 +397,7 @@ export class MyDurableObject extends DurableObject {
 			at.u = m.u;
 			at.nm = m.n;
 			at.c = m.c;
-			at.l = Math.max(1, Math.min(99, Math.floor(Number(m.l)) || 1));
+			at.l = Math.max(1, Math.min(999, Math.floor(Number(m.l)) || 1)); // (v11) 99 → 999 (게임 v3.27·v3.58 때 남은 일)
 			at.at = m.w;
 			ws.serializeAttachment(at);
 			return;
@@ -361,7 +407,7 @@ export class MyDurableObject extends DurableObject {
 		if (m.t === "rc" || m.t === "rj" || m.t === "rx") { // (v7) 레이드 방: 만들기 · 참여 · 나감 · (v8) 가득 찼거나 이미 출발한 방에는 못 들어간다
 			at.rd = null;
 			if (m.t !== "rx" && typeof m.id === "string" && RAID.test(m.id)) {
-				if (m.t === "rc" && (m.b === "boss" || m.b === "boss2")) at.rd = { id: m.id, b: m.b, h: 1, r: 0, s: 0 };
+				if (m.t === "rc" && (m.b === "boss" || m.b === "boss2" || m.b === "arena")) at.rd = { id: m.id, b: m.b, h: 1, r: 0, s: 0 };
 				else {
 					let n = 0, started = 0, b = "";
 					for (const o of this.ctx.getWebSockets()) {
@@ -369,11 +415,23 @@ export class MyDurableObject extends DurableObject {
 						const a = o.deserializeAttachment();
 						if (a && a.rd && a.rd.id === m.id) { n++; if (a.rd.s) started = 1; if (a.rd.h) b = a.rd.b; }
 					}
-					if (m.re !== 1 && (n >= RAID_CAP || started || !b)) { try { ws.send(JSON.stringify({ t: "rf", id: m.id, why: !b ? 2 : started ? 1 : 0 })); } catch (e) { /* closing */ } }
+					if (m.re !== 1 && (n >= (b === "arena" ? 2 : RAID_CAP) || started || !b)) { try { ws.send(JSON.stringify({ t: "rf", id: m.id, why: !b ? 2 : started ? 1 : 0 })); } catch (e) { /* closing */ } }
 					else at.rd = { id: m.id, h: 0, r: 0, s: m.re === 1 ? 1 : 0 };
 				}
 			}
 			ws.serializeAttachment(at);
+			return;
+		}
+		if (m.t === "ra") { // (v2.33 게임) 아레나 방: 같은 방 사람에게 한마디 (채팅 · 내 정보 · 공정모드)
+			if (!at.rd || typeof m.k !== "string" || !/^[a-z]{1,4}$/.test(m.k)) return;
+			const v = nums(m.v === undefined ? [] : m.v), s2 = m.s === undefined ? "" : m.s;
+			if (!v || typeof s2 !== "string" || s2.length > 80 || /[\u0000-\u001f\u007f\u2028\u2029]/.test(s2)) return;
+			const text = JSON.stringify({ t: "ra", from: at.u, n: at.nm, k: m.k, v, s: s2 });
+			for (const o of this.ctx.getWebSockets()) {
+				if (o === ws || (this.gone && this.gone.has(o))) continue;
+				const a = o.deserializeAttachment();
+				if (a && a.rd && a.rd.id === at.rd.id) { try { o.send(text); } catch (e) { /* closing */ } }
+			}
 			return;
 		}
 		if (m.t === "rr") { // (v8) 준비 완료 / 취소
@@ -402,7 +460,7 @@ export class MyDurableObject extends DurableObject {
 			return;
 		}
 		if (m.t === "rl") { // (v7) 열린 레이드 방 목록 (자리가 남고 아직 출발하지 않은 것만)
-			if (m.b !== "boss" && m.b !== "boss2") return;
+			if (m.b !== "boss" && m.b !== "boss2" && m.b !== "arena") return;
 			const rooms = new Map(), count = new Map(), gone = new Set();
 			for (const o of this.ctx.getWebSockets()) {
 				if (this.gone && this.gone.has(o)) continue;
@@ -412,7 +470,7 @@ export class MyDurableObject extends DurableObject {
 				if (a.rd.s) gone.add(a.rd.id);
 				if (a.rd.h && a.rd.b === m.b) rooms.set(a.rd.id, a.nm);
 			}
-			const l = [...rooms.entries()].filter(([id]) => !gone.has(id)).map(([id, nm]) => [id, nm, count.get(id) || 1]).filter((r) => r[2] < RAID_CAP).slice(0, 12);
+			const l = [...rooms.entries()].filter(([id]) => !gone.has(id)).map(([id, nm]) => [id, nm, count.get(id) || 1]).filter((r) => r[2] < (m.b === "arena" ? 2 : RAID_CAP)).slice(0, 12);
 			try {
 				ws.send(JSON.stringify({ t: "rl", b: m.b, l }));
 			} catch (e) {
@@ -475,6 +533,153 @@ export class MyDurableObject extends DurableObject {
 
 	async webSocketError(ws, error) {
 		this.left(ws);
+	}
+
+	// ───────── (v11) 월드 보스 ─────────
+	// 게임 → 서버: { t: "wh", p: 부위(0~3) 또는 핵(4), d: 피해 }  (방에 들어올 때 주소 뒤에 ?u=내번호 — 죽고 다시 들어와도 기여도가 이어진다)
+	// 서버 → 게임: { t: "wbs", T, on, end, L, h: [부위 체력 4], mh, c: 핵 체력, mc, rg: 다음 부위 재생 시각(0 = 분노 아님), now }  — 바뀔 때 0.25초에 한 번까지
+	//              { t: "wbk", p, n }  부위 p 를 n 이 부숨 · { t: "wbg", p }  분노: 부위 p 가 되살아남
+	//              { t: "wbr", win, me: [순위, 피해, 등급, [내가 부순 부위…]], n: 참가 인원, top: [[이름, 피해]…5] }  끝났을 때 (늦게 들어와도 받음)
+	// 로비: hi 에 wb: [시작 시각, 하는 중?, 길이] · 소환 10분 전과 시작 때 { t: "wbn", T, on }
+	async wbLoad() {
+		if (this.wb === undefined) this.wb = (await this.ctx.storage.get("wb")) || null;
+	}
+
+	wbTick() {
+		const now = Date.now(), ww = wbWin(now);
+		if (ww.on && (!this.wb || this.wb.T !== ww.T)) {
+			this.wb = { T: ww.T, h: WB_PART.slice(), c: WB_CORE, d: {}, pb: {}, end: 0, rg: 0 };
+			this.wbSave(true);
+			this.wbArm();
+		}
+		const w = this.wb;
+		if (!w || w.end) return;
+		if (now >= w.T + WB_LEN) { this.wbFinish(false); return; }
+		if (w.rg && now >= w.rg) { // 분노: 부서진 부위 하나가 되살아난다
+			const dead = [0, 1, 2, 3].filter((i) => w.h[i] <= 0);
+			if (dead.length) {
+				const p = dead[Math.floor(Math.random() * dead.length)];
+				w.h[p] = Math.ceil(WB_PART[p] / 2);
+				this.tell(0, JSON.stringify({ t: "wbg", p }));
+			}
+			w.rg = now + WB_REGEN;
+			this.wbSave(true);
+			this.wbSoon();
+			this.wbArm();
+		}
+	}
+
+	wbState() {
+		const w = this.wb, now = Date.now(), ww = wbWin(now);
+		if (!w) return JSON.stringify({ t: "wbs", T: ww.T, on: ww.on, end: 0, L: WB_LEN, h: WB_PART, mh: WB_PART, c: WB_CORE, mc: WB_CORE, rg: 0, now });
+		return JSON.stringify({ t: "wbs", T: w.T, on: ww.on && ww.T === w.T ? 1 : 0, end: w.end, L: WB_LEN, h: w.h, mh: WB_PART, c: w.c, mc: WB_CORE, rg: w.rg, now });
+	}
+
+	wbHit(ws, at, m) {
+		this.wbTick();
+		const w = this.wb;
+		if (!w || w.end) return;
+		const p = Math.floor(Number(m.p)), d0 = Number(m.d);
+		if (!(p >= 0 && p <= 4) || !Number.isFinite(d0) || d0 <= 0) return;
+		const u = at.u || "i" + at.id, nm = at.nm || "?";
+		let d = Math.min(WB_HITMAX, Math.floor(d0));
+		if (p < 4) {
+			if (w.h[p] <= 0) return;
+			d = Math.min(d, w.h[p]);
+			w.h[p] -= d;
+			if (w.h[p] <= 0) {
+				w.h[p] = 0;
+				w.pb[p] = u;
+				this.tell(0, JSON.stringify({ t: "wbk", p, n: nm }));
+			}
+		} else {
+			if (w.h.some((x) => x > 0)) return; // 부위가 남아 있으면 핵은 봉인 (피해 0)
+			d = Math.min(d, w.c);
+			w.c -= d;
+			if (!w.rg && w.c > 0 && w.c <= WB_CORE * WB_RAGE) { w.rg = Date.now() + WB_REGEN; this.wbArm(); }
+		}
+		const e = w.d[u] || [0, nm];
+		e[0] += d;
+		e[1] = nm;
+		w.d[u] = e;
+		if (w.c <= 0) { w.c = 0; this.wbFinish(true); return; }
+		this.wbSave(false);
+		this.wbSoon();
+	}
+
+	wbFinish(win) {
+		const w = this.wb;
+		w.end = win ? 1 : 2;
+		w.rg = 0;
+		this.wbSave(true);
+		const st = this.wbState();
+		for (const o of this.ctx.getWebSockets()) {
+			if (this.gone && this.gone.has(o)) continue;
+			const a = o.deserializeAttachment();
+			if (!a || !a.wb) continue;
+			try { o.send(st); const r = this.wbResultFor(a.u || "i" + a.id); if (r) o.send(r); } catch (e) { /* closing */ }
+		}
+	}
+
+	wbResultFor(u) {
+		const w = this.wb;
+		if (!w || !w.end) return null;
+		const list = Object.entries(w.d).sort((a, b) => b[1][0] - a[1][0]);
+		const total = list.reduce((s, x) => s + x[1][0], 0) || 1;
+		const i = list.findIndex((x) => x[0] === u);
+		const me = i < 0 ? [0, 0, "-", []] : [i + 1, list[i][1][0], wbGrade(w.end === 1, i + 1, list[i][1][0] / total), Object.keys(w.pb).filter((k) => w.pb[k] === u).map(Number)];
+		return JSON.stringify({ t: "wbr", win: w.end === 1 ? 1 : 0, me, n: list.length, top: list.slice(0, 5).map((x) => [x[1][1], x[1][0]]) });
+	}
+
+	// 바뀐 상태를 0.25초에 한 번까지 모두에게
+	wbSoon() {
+		if (this.wbT) return;
+		this.wbT = setTimeout(() => {
+			this.wbT = null;
+			this.tell(0, this.wbState());
+		}, 250);
+	}
+
+	// 저장: 큰 일은 바로, 피해는 2초에 한 번까지 (방이 잠들거나 다시 켜져도 체력이 남게)
+	wbSave(now) {
+		const go = () => { this.wbS = null; this.wbSL = Date.now(); this.ctx.storage.put("wb", this.wb); };
+		if (now) { if (this.wbS) { clearTimeout(this.wbS); } go(); return; }
+		if (this.wbS) return;
+		this.wbS = setTimeout(go, Math.max(0, 2000 - (Date.now() - (this.wbSL || 0))));
+	}
+
+	// 다음에 깨어날 때: 분노 재생 또는 제한 시간 끝
+	wbArm() {
+		const w = this.wb;
+		if (!w || w.end) return;
+		const t = Math.min(w.rg || Infinity, w.T + WB_LEN);
+		this.ctx.storage.setAlarm(t);
+	}
+
+	// 로비: 다음 알림(소환 10분 전 / 시작) 시각에 깨어나기
+	async wbNoteAlarm() {
+		const now = Date.now(), ww = wbWin(now);
+		const nx = ww.on ? wbWin(ww.T + WB_LEN).T : ww.T;
+		const t = [ww.on ? 0 : ww.T - WB_NOTE, ww.on ? 0 : ww.T, nx - WB_NOTE, nx].filter((x) => x > now + 500).sort((a, b) => a - b)[0];
+		await this.ctx.storage.setAlarm(t);
+	}
+
+	async alarm() {
+		if (!this.kind) this.kind = (await this.ctx.storage.get("kind")) || "";
+		if (this.kind === "lobby") {
+			const ww = wbWin(Date.now() + 2000);
+			const text = JSON.stringify({ t: "wbn", T: ww.T, on: ww.on });
+			for (const o of this.ctx.getWebSockets()) {
+				if (this.gone && this.gone.has(o)) continue;
+				try { o.send(text); } catch (e) { /* closing */ }
+			}
+			await this.wbNoteAlarm();
+		} else if (this.kind === "wb") {
+			await this.wbLoad();
+			this.wbTick();
+			this.tell(0, this.wbState());
+			this.wbArm();
+		}
 	}
 
 	// (v5) 소식이 끊긴 연결(유령)을 닫고 나갔다고 알린다. now: 새 사람이 들어올 때는 바로, 메시지가 올 때는 5초에 한 번만
@@ -641,7 +846,7 @@ export default {
 				return J({ ok: 0, e: "server" }, 500);
 			}
 		}
-		const m = /^\/ws\/(train-(?:[1-9]|1[0-9])|lobby|raid-[a-z0-9]{4,8})$/.exec(url.pathname);
+		const m = /^\/ws\/(train-(?:[1-9]|1[0-9])|lobby|raid-[a-z0-9]{4,8}|wb-[1-9])$/.exec(url.pathname); // (v11) wb-1 … wb-9 월드 보스 채널
 		if (!m) return new Response("pixel rpg room server: ok (v9) · edge " + ((request.cf && request.cf.colo) || "?") + " · admin v10", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
 		if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") return new Response("websocket only", { status: 426 });
 		if (!ns) return new Response("no durable object binding", { status: 500 });
