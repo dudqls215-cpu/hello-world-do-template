@@ -309,7 +309,7 @@ export class MyDurableObject extends DurableObject {
 		server.serializeAttachment({ id, s: null, w: 0, n: 0, lobby, wb: wb ? 1 : 0, u: wu, nm: null, c: null, l: 0, at: null, lt: Date.now() });
 		if (lobby) {
 			const ww = wbWin(Date.now());
-			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk")) || 0; // (v12) 오늘 여제가 잡혔나
+			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk2")) || 0; // (v12) 오늘 여제가 잡혔나 · (v12.1, 12-10 사용자 "다시 리젠") 저장 이름 wbk → wbk2 로 바꿔 그 전 처치 기록을 비움
 			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 날(UTC 날짜 번호)
 			return new Response(null, { status: 101, webSocket: client });
 		}
@@ -397,7 +397,7 @@ export class MyDurableObject extends DurableObject {
 			const d = Math.floor(Date.now() / 86400000);
 			if (m.d !== d || this.wbk === d) return;
 			this.wbk = d;
-			this.ctx.storage.put("wbk", d);
+			this.ctx.storage.put("wbk2", d);
 			this.tell(0, JSON.stringify({ t: "wbx", d }));
 			return;
 		}
