@@ -1,5 +1,6 @@
 // @ts-nocheck
-// 픽셀 RPG 방 서버 v11 — Cloudflare Workers + Durable Objects (무료 플랜)
+// 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
+// (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v12) 로비: 월드 보스 '타락한 여제' 처치일 wbx(서버 전체, 매일 한국 09:00 다시 열림)
 // (v11) 월드 보스 채널 wb-1…9: 보스 체력(부위 4·핵)·분노 재생·기여도 순위를 서버가 센다. 시간표(12:30·20:30 한국 시간 [임시]) 동안만 열린다, 30분. 로비에 소환 10분 전·시작 알림.
 //      같은 때 남은 일 정리: 로비 장소 이름에 숫자 허용(ice5-1 등), 레벨 표시 999까지, 아레나(1:1) 레이드 방.
@@ -60,6 +61,13 @@ const NAME = /^[가-힣a-zA-Z0-9]{1,12}$/; // (v4) 닉네임: 한글·영문·�
 const WHERE = /^[a-z0-9]{1,8}-[1-9]$/; // (v4) 어디 있는지: 장소 이름-방 번호 (예: lab-3)
 const ACCT_ID = /^[a-z0-9]{4,12}$/; // (v9) 계정 아이디
 const ACCT_MAX = 60000; // (v9) 저장 한 덩어리의 최대 길이(글자)
+// (v13) 의뢰 게시판 [임시] 값
+const BD_DEV = "pixelia"; // 개발자 계정 아이디 (게임 DEV.id 와 같게)
+const BD_KEEP = 200; // 보관하는 글 수 (넘으면 오래된 글부터 지움)
+const BD_TI = 24, BD_TX = 300, BD_CM = 100, BD_CMN = 50; // 제목·본문·댓글 글자 수, 글 하나의 댓글 수
+const BD_GAP_P = 60000, BD_GAP_C = 10000; // 쿨타임(ms): 글 · 댓글 (계정마다)
+const BD_OWN_DEL = true; // 글쓴이가 자기 글·댓글을 지울 수 있나
+const BD_BAD = ["씨발", "시발", "ㅅㅂ", "ㅆㅂ", "병신", "ㅂㅅ", "좆", "개새끼", "니애미", "fuck", "shit"]; // [임시] 가리는 말(최소)
 const ADMIN_FAILS = 5; // (v10) 관리자 키를 이만큼 틀리면
 const ADMIN_LOCK = 600000; // (v10) 이만큼(ms) 관리자 기능을 쉰다
 const TEMP_CH = "abcdefghjkmnpqrstuvwxyz23456789"; // (v10) 임시 비밀번호 글자 (헷갈리는 i l o 0 1 뺌)
@@ -154,6 +162,17 @@ function wbGrade(win, rank, share) {
 	return "C";
 }
 
+// (v13) 게시판 글: 제어 문자 없애고, 줄바꿈은 3줄까지(본문만), 가리는 말은 *** . 길이 넘거나 비면 null
+function bdText(v, max, lines) {
+	if (typeof v !== "string") return null;
+	let t = v.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f\u2028\u2029]/g, "");
+	t = lines ? t.split("\n").map((x) => x.replace(/[ \t]+/g, " ").trim()).join("\n").replace(/\n{3,}/g, "\n\n").trim() : t.replace(/\s+/g, " ").trim();
+	const n = [...t].length;
+	if (n < 1 || n > max) return null;
+	for (const w of BD_BAD) t = t.split(w).join("*".repeat(Math.min(3, [...w].length)));
+	return t;
+}
+
 export class MyDurableObject extends DurableObject {
 	constructor(ctx, env) {
 		super(ctx, env);
@@ -217,6 +236,75 @@ export class MyDurableObject extends DurableObject {
 	}
 
 	// 새 접속. 방이 차 있으면 4001 로 닫는다. 아니면 번호를 주고, 지금 방에 있는 사람들의 마지막 상태(와 이름)를 알려 준다
+	// (v13) 의뢰 게시판 방(board) — 바깥에서는 못 부르고, export default 가 계정 열쇠를 확인한 뒤 { op, id, dev, ... } 로 부른다
+	//   저장: "bp:<번호>" = { n, id, nk, dv, ti, tx, at, c: [{ n, id, nk, dv, tx, at }] } · "bseq" 다음 번호 · 쿨타임은 메모리(방이 잠들면 풀림)
+	async bdLoad() {
+		if (this.bd) return this.bd;
+		const m = await this.ctx.storage.list({ prefix: "bp:" });
+		this.bd = [...m.values()].sort((a, b) => b.n - a.n);
+		this.bseq = (await this.ctx.storage.get("bseq")) || 0;
+		this.bgap = new Map();
+		return this.bd;
+	}
+	async board(request) {
+		let m = null;
+		try {
+			m = JSON.parse(await request.text());
+		} catch (e) {
+			return J({ ok: 0, e: "bad" });
+		}
+		const L = await this.bdLoad(), st = this.ctx.storage, now = Date.now();
+		const sum = (p) => ({ n: p.n, nk: p.nk, dv: p.dv ? 1 : 0, ti: p.ti, at: p.at, cn: p.c.length, mine: p.id === m.id ? 1 : 0 });
+		const full = (p) => ({ n: p.n, nk: p.nk, dv: p.dv ? 1 : 0, ti: p.ti, tx: p.tx, at: p.at, mine: p.id === m.id ? 1 : 0, c: p.c.map((c) => ({ n: c.n, nk: c.nk, dv: c.dv ? 1 : 0, tx: c.tx, at: c.at, mine: c.id === m.id ? 1 : 0 })) });
+		const find = (n) => L.find((p) => p.n === Math.floor(Number(n)));
+		if (m.op === "list") return J({ ok: 1, l: L.map(sum), dev: m.dev ? 1 : 0 });
+		if (m.op === "get") {
+			const p = find(m.n);
+			return p ? J({ ok: 1, p: full(p), dev: m.dev ? 1 : 0 }) : J({ ok: 0, e: "gone" });
+		}
+		if (m.op === "post" || m.op === "cmt") {
+			const gk = m.op + ":" + m.id, gap = m.op === "post" ? BD_GAP_P : BD_GAP_C, last = this.bgap.get(gk) || 0;
+			if (!m.dev && now - last < gap) return J({ ok: 0, e: "wait", s: Math.ceil((gap - (now - last)) / 1000) });
+			if (m.op === "post") {
+				const ti = bdText(m.ti, BD_TI, false), tx = bdText(m.tx, BD_TX, true);
+				if (!ti || !tx) return J({ ok: 0, e: "len" });
+				const p = { n: ++this.bseq, id: m.id, nk: m.nk, dv: m.dev ? 1 : 0, ti, tx, at: now, c: [] };
+				L.unshift(p);
+				await st.put("bseq", this.bseq);
+				await st.put("bp:" + p.n, p);
+				while (L.length > BD_KEEP) await st.delete("bp:" + L.pop().n);
+				this.bgap.set(gk, now);
+				return J({ ok: 1, n: p.n });
+			}
+			const p = find(m.n);
+			if (!p) return J({ ok: 0, e: "gone" });
+			if (p.c.length >= BD_CMN) return J({ ok: 0, e: "full" });
+			const tx = bdText(m.tx, BD_CM, false);
+			if (!tx) return J({ ok: 0, e: "len" });
+			p.c.push({ n: (p.c.reduce((a, c) => Math.max(a, c.n), 0) || 0) + 1, id: m.id, nk: m.nk, dv: m.dev ? 1 : 0, tx, at: now });
+			await st.put("bp:" + p.n, p);
+			this.bgap.set(gk, now);
+			return J({ ok: 1, p: full(p) });
+		}
+		if (m.op === "del") {
+			const p = find(m.n);
+			if (!p) return J({ ok: 0, e: "gone" });
+			if (m.c) { // 댓글 하나
+				const i = p.c.findIndex((c) => c.n === Math.floor(Number(m.c)));
+				if (i < 0) return J({ ok: 0, e: "gone" });
+				if (!m.dev && !(BD_OWN_DEL && p.c[i].id === m.id)) return J({ ok: 0, e: "perm" });
+				p.c.splice(i, 1);
+				await st.put("bp:" + p.n, p);
+				return J({ ok: 1, p: full(p) });
+			}
+			if (!m.dev && !(BD_OWN_DEL && p.id === m.id)) return J({ ok: 0, e: "perm" });
+			L.splice(L.indexOf(p), 1);
+			await st.delete("bp:" + p.n);
+			return J({ ok: 1 });
+		}
+		return J({ ok: 0, e: "bad" });
+	}
+
 	// (v9) 계정: 만들기 · 로그인 · 읽기 · 저장 · 로그아웃
 	async acct(request, path) {
 		let m = null;
@@ -256,6 +344,7 @@ export class MyDurableObject extends DurableObject {
 		}
 		if (!u || typeof m.tok !== "string" || !u.toks.includes(await sha(m.tok))) return J({ ok: 0, e: "auth" });
 		if (path === "/acct/load") return J({ ok: 1, rev: u.rev, data: u.data });
+		if (path === "/acct/who") return J({ ok: 1 }); // (v13) 열쇠 확인만 — 바깥에서는 못 부름(아래 export default 가 /board/ 에서만 부른다)
 		if (path === "/acct/save") {
 			if (typeof m.data !== "string" || m.data.length > ACCT_MAX) return J({ ok: 0, e: "big" });
 			if (u.data !== null && Math.floor(Number(m.rev)) !== u.rev) return J({ ok: 0, e: "conflict", rev: u.rev, data: u.data });
@@ -277,6 +366,7 @@ export class MyDurableObject extends DurableObject {
 	async fetch(request) {
 		if (new URL(request.url).pathname.startsWith("/acct/")) return this.acct(request, new URL(request.url).pathname);
 		if (new URL(request.url).pathname.startsWith("/admin-")) return this.admin(request, new URL(request.url).pathname); // (v10)
+		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
 		if (new URL(request.url).pathname === "/where") { // (v6) 이 방이 있는 데이터센터
 			let colo = "?";
 			try {
@@ -843,6 +933,39 @@ export default {
 			return new Response(out.join("\n") + "\n(v9 · " + PLACE + " · 이 요청이 들어온 곳 " + ((request.cf && request.cf.colo) || "?") + ")", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
 		}
 		if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return adminRoute(request, url, ns); // (v10) 관리자
+		if (url.pathname.startsWith("/board/")) { // (v13) 의뢰 게시판
+			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+			const bm = /^\/board\/(list|get|post|cmt|del)$/.exec(url.pathname);
+			if (request.method !== "POST" || !bm || !ns) return J({ ok: 0, e: "bad" }, 404);
+			let m = null;
+			try {
+				m = JSON.parse((await request.text()).slice(0, 4000));
+			} catch (e) {
+				return J({ ok: 0, e: "bad" });
+			}
+			if (!m || typeof m !== "object") return J({ ok: 0, e: "bad" });
+			const op = bm[1], o = { op, n: m.n, c: m.c, ti: m.ti, tx: m.tx, id: "", dev: 0, nk: "" };
+			const write = op === "post" || op === "cmt" || op === "del";
+			if (typeof m.id === "string" && ACCT_ID.test(m.id) && typeof m.tok === "string" && m.tok.length <= 64) { // 열쇠가 맞을 때만 그 아이디로 친다
+				try {
+					const r = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok }) }))).json();
+					if (r && r.ok) { o.id = m.id; o.dev = m.id === BD_DEV ? 1 : 0; }
+				} catch (e) {
+					return J({ ok: 0, e: "server" }, 500);
+				}
+			}
+			if (write && !o.id) return J({ ok: 0, e: "auth" });
+			if (write && op !== "del") {
+				if (typeof m.nk !== "string" || !NAME.test(m.nk)) return J({ ok: 0, e: "nick" });
+				if (!o.dev && m.nk.toLowerCase() === "pixelia") return J({ ok: 0, e: "nick" }); // 개발자 이름은 개발자만
+				o.nk = m.nk;
+			}
+			try {
+				return await ns.get(ns.idFromName("board"), { locationHint: PLACE }).fetch(new Request("https://room/board-op", { method: "POST", body: JSON.stringify(o) }));
+			} catch (e) {
+				return J({ ok: 0, e: "server" }, 500);
+			}
+		}
 		if (url.pathname.startsWith("/acct/")) { // (v9) 계정
 			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 			if (request.method !== "POST" || !/^\/acct\/(signup|login|load|save|logout)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
