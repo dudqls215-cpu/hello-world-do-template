@@ -1,5 +1,6 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v11 — Cloudflare Workers + Durable Objects (무료 플랜)
+// (v12) 로비: 월드 보스 '타락한 여제' 처치일 wbx(서버 전체, 매일 한국 09:00 다시 열림)
 // (v11) 월드 보스 채널 wb-1…9: 보스 체력(부위 4·핵)·분노 재생·기여도 순위를 서버가 센다. 시간표(12:30·20:30 한국 시간 [임시]) 동안만 열린다, 30분. 로비에 소환 10분 전·시작 알림.
 //      같은 때 남은 일 정리: 로비 장소 이름에 숫자 허용(ice5-1 등), 레벨 표시 999까지, 아레나(1:1) 레이드 방.
 // (v10) 관리자: https://<서버 주소>/admin 을 열면 관리자 화면. 관리자 키(Cloudflare 비밀 값 ADMIN_KEY)를 넣고
@@ -308,7 +309,8 @@ export class MyDurableObject extends DurableObject {
 		server.serializeAttachment({ id, s: null, w: 0, n: 0, lobby, wb: wb ? 1 : 0, u: wu, nm: null, c: null, l: 0, at: null, lt: Date.now() });
 		if (lobby) {
 			const ww = wbWin(Date.now());
-			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN] })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이]
+			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk")) || 0; // (v12) 오늘 여제가 잡혔나
+			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 날(UTC 날짜 번호)
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const who = [];
@@ -391,6 +393,14 @@ export class MyDurableObject extends DurableObject {
 	//   { t: "d", to, k, v, s }      번호 to 인 사람에게 쪽지 → 그 사람에게 { t: "d", from, n, c, l, w, k, v, s }. 없으면 나에게 { t: "nf", to, k }
 	lobbyMessage(ws, at, m) {
 		if (!m || typeof m !== "object") return;
+		if (m.t === "wbx") { // (v12) 월드 보스 '타락한 여제' 처치: 서버 전체에서 다음 날 한국 09:00(= UTC 00:00)까지 닫힌다 (12-10 사용자)
+			const d = Math.floor(Date.now() / 86400000);
+			if (m.d !== d || this.wbk === d) return;
+			this.wbk = d;
+			this.ctx.storage.put("wbk", d);
+			this.tell(0, JSON.stringify({ t: "wbx", d }));
+			return;
+		}
 		if (m.t === "me") {
 			if (typeof m.u !== "string" || !CODE.test(m.u) || typeof m.n !== "string" || !NAME.test(m.n)) return;
 			if (typeof m.c !== "string" || !CLASS.test(m.c) || typeof m.w !== "string" || !WHERE.test(m.w)) return;
