@@ -1,6 +1,8 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
+// (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
+// (v15) 월드 보스 '에르딘' 처치 기록도 서버 전체(로비 fbx {s: 6시간 칸} → fbk1 저장·모두에게 알림, hi에 fbk) · /wbregen {b:"fb"} 이면 에르딘 리젠({ t: "fbz" })
 // (v12) 로비: 월드 보스 '타락한 여제' 처치일 wbx(서버 전체, 매일 한국 09:00 다시 열림)
 // (v11) 월드 보스 채널 wb-1…9: 보스 체력(부위 4·핵)·분노 재생·기여도 순위를 서버가 센다. 시간표(12:30·20:30 한국 시간 [임시]) 동안만 열린다, 30분. 로비에 소환 10분 전·시작 알림.
 //      같은 때 남은 일 정리: 로비 장소 이름에 숫자 허용(ice5-1 등), 레벨 표시 999까지, 아레나(1:1) 레이드 방.
@@ -367,6 +369,18 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname.startsWith("/acct/")) return this.acct(request, new URL(request.url).pathname);
 		if (new URL(request.url).pathname.startsWith("/admin-")) return this.admin(request, new URL(request.url).pathname); // (v10)
 		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
+		if (new URL(request.url).pathname === "/wb-reset") { // (v14, 12-11 사용자) 개발자 계정이 여제를 다시 리젠 — 바깥에서는 못 부름(아래 /wbregen 이 개발자 확인 뒤 로비 방에만 부른다)
+			if (new URL(request.url).searchParams.get("b") === "fb") { // (v15) 에르딘
+				this.fbk = 0;
+				await this.ctx.storage.put("fbk1", 0);
+				this.tell(0, JSON.stringify({ t: "fbz" }));
+				return J({ ok: 1 });
+			}
+			this.wbk = 0;
+			await this.ctx.storage.put("wbk3", 0);
+			this.tell(0, JSON.stringify({ t: "wbz" }));
+			return J({ ok: 1 });
+		}
 		if (new URL(request.url).pathname === "/where") { // (v6) 이 방이 있는 데이터센터
 			let colo = "?";
 			try {
@@ -400,7 +414,8 @@ export class MyDurableObject extends DurableObject {
 		if (lobby) {
 			const ww = wbWin(Date.now());
 			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk3")) || 0; // (v12) 오늘 여제가 잡혔나 · (v12.1, 12-10 사용자 "다시 리젠") 저장 이름 wbk → wbk2 → wbk3(20:30) 로 바꿔 그 전 처치 기록을 비움
-			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 날(UTC 날짜 번호)
+			if (this.fbk === undefined) this.fbk = (await this.ctx.storage.get("fbk1")) || 0; // (v15) 에르딘을 잡은 6시간 칸 번호
+			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 날(UTC 날짜 번호)
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const who = [];
@@ -483,6 +498,14 @@ export class MyDurableObject extends DurableObject {
 	//   { t: "d", to, k, v, s }      번호 to 인 사람에게 쪽지 → 그 사람에게 { t: "d", from, n, c, l, w, k, v, s }. 없으면 나에게 { t: "nf", to, k }
 	lobbyMessage(ws, at, m) {
 		if (!m || typeof m !== "object") return;
+		if (m.t === "fbx") { // (v15, 12-11 사용자) 월드 보스 '에르딘' 처치: 서버 전체에서 다음 한국 03·09·15·21시(= 6시간 칸)까지 닫힌다
+			const s = Math.floor(Date.now() / 21600000);
+			if (m.s !== s || this.fbk === s) return;
+			this.fbk = s;
+			this.ctx.storage.put("fbk1", s);
+			this.tell(0, JSON.stringify({ t: "fbx", s }));
+			return;
+		}
 		if (m.t === "wbx") { // (v12) 월드 보스 '타락한 여제' 처치: 서버 전체에서 다음 날 한국 09:00(= UTC 00:00)까지 닫힌다 (12-10 사용자)
 			const d = Math.floor(Date.now() / 86400000);
 			if (m.d !== d || this.wbk === d) return;
@@ -962,6 +985,24 @@ export default {
 			}
 			try {
 				return await ns.get(ns.idFromName("board"), { locationHint: PLACE }).fetch(new Request("https://room/board-op", { method: "POST", body: JSON.stringify(o) }));
+			} catch (e) {
+				return J({ ok: 0, e: "server" }, 500);
+			}
+		}
+		if (url.pathname === "/wbregen") { // (v14, 12-11 사용자) 월드 보스 '타락한 여제' 다시 리젠: 개발자 계정(BD_DEV)만
+			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+			if (request.method !== "POST" || !ns) return J({ ok: 0, e: "bad" }, 404);
+			let m = null;
+			try {
+				m = JSON.parse((await request.text()).slice(0, 1000));
+			} catch (e) {
+				return J({ ok: 0, e: "bad" });
+			}
+			if (!m || m.id !== BD_DEV || typeof m.tok !== "string" || m.tok.length > 64) return J({ ok: 0, e: "auth" });
+			try {
+				const r = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok }) }))).json();
+				if (!r || !r.ok) return J({ ok: 0, e: "auth" });
+				return await ns.get(ns.idFromName(ROOMS + "lobby"), { locationHint: PLACE }).fetch(new Request("https://room/wb-reset" + (m.b === "fb" ? "?b=fb" : ""), { method: "POST" }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
 			}
