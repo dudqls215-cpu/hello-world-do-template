@@ -2,6 +2,7 @@
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
+// (v16) 탑 11~40층(방 번호 20~42)도 접속되게: train-1 … train-99 받음 (전엔 train-19까지라 얼음·사막·요정·해안·용암 층은 늘 혼자)
 // (v15) 월드 보스 '에르딘' 처치 기록도 서버 전체(로비 fbx {s: 6시간 칸} → fbk1 저장·모두에게 알림, hi에 fbk) · /wbregen {b:"fb"} 이면 에르딘 리젠({ t: "fbz" })
 // (v12) 로비: 월드 보스 '타락한 여제' 처치일 wbx(서버 전체, 매일 한국 09:00 다시 열림)
 // (v11) 월드 보스 채널 wb-1…9: 보스 체력(부위 4·핵)·분노 재생·기여도 순위를 서버가 센다. 시간표(12:30·20:30 한국 시간 [임시]) 동안만 열린다, 30분. 로비에 소환 10분 전·시작 알림.
@@ -1020,7 +1021,7 @@ export default {
 				return J({ ok: 0, e: "server" }, 500);
 			}
 		}
-		const m = /^\/ws\/(train-(?:[1-9]|1[0-9])|lobby|raid-[a-z0-9]{4,8}|wb-[1-9])$/.exec(url.pathname); // (v11) wb-1 … wb-9 월드 보스 채널
+		const m = /^\/ws\/(train-[1-9][0-9]?|lobby|raid-[a-z0-9]{4,8}|wb-[1-9])$/.exec(url.pathname); // (v11) wb-1 … wb-9 월드 보스 채널
 		if (!m) return new Response("pixel rpg room server: ok (v9) · edge " + ((request.cf && request.cf.colo) || "?") + " · admin v10", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
 		if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") return new Response("websocket only", { status: 426 });
 		if (!ns) return new Response("no durable object binding", { status: 500 });
