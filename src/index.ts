@@ -63,6 +63,7 @@ const CODE = /^[a-z0-9]{8}$/; // (v4) 사람 번호: 게임이 기기마다 한 
 const NAME = /^[가-힣a-zA-Z0-9]{1,12}$/; // (v4) 닉네임: 한글·영문·숫자 12자까지
 const WHERE = /^[a-z0-9]{1,8}-[1-9]$/; // (v4) 어디 있는지: 장소 이름-방 번호 (예: lab-3)
 const ACCT_ID = /^[a-z0-9]{4,12}$/; // (v9) 계정 아이디
+const OLD_SAVE = '"pixelrpg.chars.v2":"'; // (v17) 옛 캐릭터 저장이 들어 있는 표시 (값이 글자일 때만)
 const ACCT_MAX = 60000; // (v9) 저장 한 덩어리의 최대 길이(글자)
 // (v13) 의뢰 게시판 [임시] 값
 const BD_DEV = "pixelia"; // 개발자 계정 아이디 (게임 DEV.id 와 같게)
@@ -351,6 +352,8 @@ export class MyDurableObject extends DurableObject {
 		if (path === "/acct/save") {
 			if (typeof m.data !== "string" || m.data.length > ACCT_MAX) return J({ ok: 0, e: "big" });
 			if (u.data !== null && Math.floor(Number(m.rev)) !== u.rev) return J({ ok: 0, e: "conflict", rev: u.rev, data: u.data });
+			// (v17, 12-12 사용자 '서버 초기화') 게임 v4.22부터 캐릭터 저장 이름이 chars.v2 → chars.v3. 옛 캐릭터가 든 저장이 새 저장으로 처음 바뀔 때 옛 것을 한 번 따로 남겨 둔다(되돌리기용, 지우지 않음)
+			if (typeof u.data === "string" && u.data.includes(OLD_SAVE) && !m.data.includes(OLD_SAVE) && !(await st.get("old1:" + m.id))) await st.put("old1:" + m.id, { data: u.data, rev: u.rev, at: now });
 			u.data = m.data;
 			u.rev = (u.rev || 0) + 1;
 			u.at = now;
