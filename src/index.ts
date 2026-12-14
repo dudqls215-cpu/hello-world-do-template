@@ -1,5 +1,6 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
+// (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
 // (v16) 탑 11~40층(방 번호 20~42)도 접속되게: train-1 … train-99 받음 (전엔 train-19까지라 얼음·사막·요정·해안·용암 층은 늘 혼자)
@@ -188,6 +189,25 @@ export class MyDurableObject extends DurableObject {
 		}
 	}
 
+	// (v18) v5.00 공유 보스 방(boss5) — 바깥에서는 못 부르고 export default 가 { op: "get"|"defeat", area, gen } 로 부른다.
+	//   판정 간격 600~1800초 [임시] · 매 판정 30% · 살아 있는 동안 판정 멈춤 · 그 회차를 쓰러뜨린 뒤에만 다음 예약. 저장 "b5:<보스>" = { g 회차, a 살아 있음, d 다음 판정 시각 }
+	//   판정은 요청이 올 때 지난 판정을 순서대로 다 해 봄(알람 안 씀 — 방 알람은 다른 일에 씀). 한 방 안이라 한 번만 생김.
+	async boss5(request) {
+		const B5 = { MapleBelfry: "golem", BlightHollow: "fwt" }, MIN = 600, MAX = 1800;
+		const later = (t) => t + (MIN + Math.floor(Math.random() * (MAX - MIN + 1))) * 1000;
+		let o; try { o = await request.json(); } catch (e) { return J({ error: "body" }, 400); }
+		const id = B5[o.area]; if (!id) return J({ error: "area" }, 404);
+		const now = Date.now(); let st = (await this.ctx.storage.get("b5:" + id)) || { g: 0, a: 0, d: later(now) }, ch = !st.v;
+		st.v = 1;
+		for (let n = 0; !st.a && st.d <= now && n < 500; n++) { ch = true; if (Math.random() < 0.3) { st.g++; st.a = 1; st.d = null; } else st.d = later(st.d); }
+		if (!st.a && st.d <= now) st.d = later(now);
+		let ok = false;
+		if (o.op === "defeat") { if (st.a && st.g === o.gen) { st.a = 0; st.d = later(now); ok = true; ch = true; } }
+		if (ch) await this.ctx.storage.put("b5:" + id, st);
+		const pub = { world: "live", area: o.area, id, alive: !!st.a, generation: st.g, x: 960, y: 240 };
+		return J(o.op === "defeat" ? { ok, state: pub } : pub);
+	}
+
 	// (v10) 관리자 — 바깥에서는 부를 수 없고, 아래 export default 가 키를 확인한 뒤에만 부른다
 	//   /admin-gate  (관리자 문지기 방) 키 확인 + 틀린 횟수 세기
 	//   /admin-list  (계정 방) 이 방에 있는 아이디들
@@ -373,6 +393,7 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname.startsWith("/acct/")) return this.acct(request, new URL(request.url).pathname);
 		if (new URL(request.url).pathname.startsWith("/admin-")) return this.admin(request, new URL(request.url).pathname); // (v10)
 		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
+		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
 		if (new URL(request.url).pathname === "/wb-reset") { // (v14, 12-11 사용자) 개발자 계정이 여제를 다시 리젠 — 바깥에서는 못 부름(아래 /wbregen 이 개발자 확인 뒤 로비 방에만 부른다)
 			if (new URL(request.url).searchParams.get("b") === "fb") { // (v15) 에르딘
 				this.fbk = 0;
@@ -1009,6 +1030,17 @@ export default {
 				return await ns.get(ns.idFromName(ROOMS + "lobby"), { locationHint: PLACE }).fetch(new Request("https://room/wb-reset" + (m.b === "fb" ? "?b=fb" : ""), { method: "POST" }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
+			}
+		}
+		{ const bm = /^\/api\/boss\/([A-Za-z]{1,20})(\/defeat)?$/.exec(url.pathname); // (v18) v5.00 공유 보스
+			if (bm && ns) {
+				const H = { ...CORS, "access-control-allow-methods": "GET, POST, OPTIONS" };
+				if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: H });
+				let gen = null;
+				if (bm[2]) { if (request.method !== "POST") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: H }); const t = await request.text(); if (t.length > 200) return new Response(JSON.stringify({ error: "body" }), { status: 400, headers: H }); try { gen = JSON.parse(t).generation; } catch (e) { } if (!Number.isSafeInteger(gen)) return new Response(JSON.stringify({ error: "generation" }), { status: 400, headers: H }); }
+				else if (request.method !== "GET") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: H });
+				const r = await ns.get(ns.idFromName("boss5"), { locationHint: PLACE }).fetch(new Request("https://room/boss5", { method: "POST", body: JSON.stringify({ op: bm[2] ? "defeat" : "get", area: bm[1], gen }) }));
+				return new Response(await r.text(), { status: r.status, headers: H });
 			}
 		}
 		if (url.pathname.startsWith("/acct/")) { // (v9) 계정
