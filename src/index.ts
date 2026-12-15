@@ -52,6 +52,7 @@ const WB_REGEN = 20000; // [임시] 분노 중 이만큼(ms)마다 부서진 부
 const WB_HITMAX = 3000000; // [임시] 메시지 하나의 최대 피해 (이보다 크면 잘라 셈)
 const WB_CAPX = 16; // 이미 싸운 사람(피해 기록 있음)이 죽고 다시 들어올 때는 12명이 차 있어도 여기까지 받아 준다
 const MAX_LEN = 160; // 받는 메시지의 최대 길이(글자)
+const VFX_LEN = 1400; // (v19) 이펙트 묶음 { t: "v" } 만 이 길이까지 (숫자 160개)
 const STALE = 30000; // (v5) 방: 이만큼(ms) 소식이 없으면 유령으로 보고 닫는다 (게임은 6초마다 상태를 다시 보낸다)
 const LOBBY_STALE = 70000; // (v5) 로비: 게임이 25초마다 "p" 를 보낸다
 const MAX_RATE = 30; // 한 사람이 1초에 보낼 수 있는 메시지 수. 넘는 것은 버린다
@@ -130,6 +131,17 @@ function cleanEvent(m) {
 	if (typeof m.k !== "string" || !/^[a-z]{1,6}$/.test(m.k)) return null;
 	const v = nums(m.v);
 	return v ? { k: m.k, v } : null;
+}
+
+// (v19) 보이기만 하는 이펙트 묶음: { t: "v", v: 숫자 160개 이하 } — 받은 쪽은 그림만 그린다(피해 없음). 1초 30개 한도는 다른 메시지와 같이
+function cleanVfx(m) {
+	if (!m || typeof m !== "object" || m.t !== "v" || !Array.isArray(m.v) || m.v.length < 1 || m.v.length > 160) return null;
+	const out = [];
+	for (const n of m.v) {
+		if (typeof n !== "number" || !Number.isFinite(n)) return null;
+		out.push(Math.round(Math.max(-100000, Math.min(100000, n)) * 10) / 10);
+	}
+	return out;
 }
 
 // (v6) 채팅: 글자만 남기고(제어 문자 없앰, 공백 하나로) 1~40자면 그 글, 아니면 null
@@ -455,7 +467,7 @@ export class MyDurableObject extends DurableObject {
 
 	// 누군가의 상태나 사건이 왔다: 검사하고, (상태는) 기억해 두고, 같은 방의 다른 사람들에게 전달
 	async webSocketMessage(ws, message) {
-		if (typeof message !== "string" || message.length > MAX_LEN) return;
+		if (typeof message !== "string" || message.length > (message.startsWith('{"t":"v"') ? VFX_LEN : MAX_LEN)) return;
 		const at = ws.deserializeAttachment();
 		if (!at) return;
 		at.lt = Date.now(); // (v5) 마지막으로 소식이 온 때
@@ -503,6 +515,12 @@ export class MyDurableObject extends DurableObject {
 			at.ct = now;
 			ws.serializeAttachment(at);
 			this.tell(at.id, JSON.stringify({ t: "c", id: at.id, s: ch }));
+			return;
+		}
+		const vf = cleanVfx(m);
+		if (vf) { // (v19) 이펙트 묶음: 기억하지 않고 전달만
+			ws.serializeAttachment(at);
+			this.tell(at.id, JSON.stringify({ t: "v", id: at.id, v: vf }));
 			return;
 		}
 		const s = clean(m), ev = s ? null : cleanEvent(m), nm = s || ev ? null : cleanName(m);
