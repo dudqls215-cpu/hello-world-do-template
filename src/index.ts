@@ -1,5 +1,6 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
+// (v20) 크리스마스 산타 처치: 로비 { t: "xsk" } → 서버 전체 경험치 +50% 1시간, 모두에게 { t: "xsk", u: 끝 시각, n: 잡은 사람 } · hi 에 xsb
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
@@ -452,7 +453,8 @@ export class MyDurableObject extends DurableObject {
 			const ww = wbWin(Date.now());
 			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk3")) || 0; // (v12) 오늘 여제가 잡혔나 · (v12.1, 12-10 사용자 "다시 리젠") 저장 이름 wbk → wbk2 → wbk3(20:30) 로 바꿔 그 전 처치 기록을 비움
 			if (this.fbk === undefined) this.fbk = (await this.ctx.storage.get("fbk1")) || 0; // (v15) 에르딘을 잡은 6시간 칸 번호
-			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 날(UTC 날짜 번호)
+			if (this.xsb === undefined) this.xsb = (await this.ctx.storage.get("xsb1")) || null; // (v20) 산타 버프 [끝 시각, 잡은 사람]
+			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk, xsb: this.xsb ? [this.xsb[0], this.xsb[1]] : null })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 날(UTC 날짜 번호)
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const who = [];
@@ -570,6 +572,15 @@ export class MyDurableObject extends DurableObject {
 		}
 		ws.serializeAttachment(at);
 		if (!at.u) return; // 자기소개 전에는 묻거나 쪽지를 보낼 수 없다
+		if (m.t === "xsk") { // (v20, 12-17 사용자) 크리스마스 산타 처치: 서버 전체 경험치 +50% 1시간(다시 잡으면 그때부터 1시간), 모두에게 누가 잡았는지 알림
+			const now = Date.now();
+			if (this.xsb && now - this.xsb[2] < 30000) return; // 30초 안에 또 오면 무시 [임시]
+			const n = String(at.nm || "").slice(0, 16);
+			this.xsb = [now + 3600000, n, now];
+			this.ctx.storage.put("xsb1", this.xsb);
+			this.tell(0, JSON.stringify({ t: "xsk", u: this.xsb[0], n }));
+			return;
+		}
 		if (m.t === "rc" || m.t === "rj" || m.t === "rx") { // (v7) 레이드 방: 만들기 · 참여 · 나감 · (v8) 가득 찼거나 이미 출발한 방에는 못 들어간다
 			at.rd = null;
 			if (m.t !== "rx" && typeof m.id === "string" && RAID.test(m.id)) {
