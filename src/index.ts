@@ -1,6 +1,7 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
 // (v20) 크리스마스 산타 처치: 로비 { t: "xsk" } → 서버 전체 경험치 +50% 1시간, 모두에게 { t: "xsk", u: 끝 시각, n: 잡은 사람 } · hi 에 xsb
+// (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
@@ -57,6 +58,7 @@ const MAX_LEN = 160; // 받는 메시지의 최대 길이(글자)
 const VFX_LEN = 1400; // (v19) 이펙트 묶음 { t: "v" } 만 이 길이까지 (숫자 160개)
 const STALE = 30000; // (v5) 방: 이만큼(ms) 소식이 없으면 유령으로 보고 닫는다 (게임은 6초마다 상태를 다시 보낸다)
 const LOBBY_STALE = 70000; // (v5) 로비: 게임이 25초마다 "p" 를 보낸다
+const MOB_KEEP = 300000; // (v22) [임시] 방이 빈 뒤 몬스터 기록을 기억하는 시간(ms)
 const MAX_RATE = 30; // 한 사람이 1초에 보낼 수 있는 메시지 수. 넘는 것은 버린다
 const CHAT_MAX = 40; // (v6) 채팅 글자 수
 const CHAT_GAP = 800; // (v6) 한 사람의 채팅 사이 최소 간격(ms)
@@ -464,6 +466,12 @@ export class MyDurableObject extends DurableObject {
 			if (a && a.s && !a.lobby) who.push(a.u ? [a.id, a.s, a.nm, a.u] : [a.id, a.s]);
 		}
 		server.send(JSON.stringify({ t: "hi", id, cap: raid ? RAID_CAP : CAP, who, v: 9, mob: 1 })); // (v21) mob: 서버가 몬스터 체력·처치를 센다
+		if (this.mobs) { // (v22) 들어온 사람에게 몬스터 표: [번호, 체력, 죽은 지 몇 ms(살아 있으면 -1)]
+			const now = Date.now();
+			if (this.mobsEmpty && now - this.mobsEmpty > MOB_KEEP) this.mobs = null;
+			else if (this.mobs.size) server.send(JSON.stringify({ t: "mst", l: [...this.mobs].map(([n, e]) => [n, Math.round(e.hp), e.d ? Math.min(3600000, now - (e.at || now)) : -1]) }));
+		}
+		this.mobsEmpty = 0;
 		if (wb) { this.wbTick(); try { server.send(this.wbState()); } catch (e) { /* closing */ } const r = this.wbResultFor(wu); if (r) try { server.send(r); } catch (e) { /* closing */ } }
 		return new Response(null, { status: 101, webSocket: client });
 	}
@@ -897,7 +905,7 @@ export class MyDurableObject extends DurableObject {
 	left(ws) {
 		const at = ws.deserializeAttachment();
 		if (at && !at.lobby) this.tell(at.id, JSON.stringify({ t: "bye", id: at.id }));
-		if (at && !at.lobby && this.mobs && !this.ctx.getWebSockets().some((o) => o !== ws && !(this.gone && this.gone.has(o)))) this.mobs = null; // (v21) 방이 비면 몬스터 체력 기록도 비움
+		if (at && !at.lobby && this.mobs && !this.ctx.getWebSockets().some((o) => o !== ws && !(this.gone && this.gone.has(o)))) this.mobsEmpty = Date.now(); // (v22) 방이 비어도 5분은 기억(죽은 시각·체력), 그 뒤 들어오면 비움
 	}
 
 	// ───────── (v21, 12-17 사용자 "서버가 체력·처치만 맡기") 몬스터 체력·처치 ─────────
@@ -909,7 +917,7 @@ export class MyDurableObject extends DurableObject {
 		if (!this.mobs) this.mobs = new Map();
 		const v = ev.v;
 		if (ev.k === "md") {
-			for (const n of v) { const e = this.mobs.get(n); if (e) { e.hp = 0; e.d = 1; } }
+			for (const n of v) { const e = this.mobs.get(n); if (e && !e.d) { e.hp = 0; e.d = 1; e.at = Date.now(); } }
 			return;
 		}
 		for (let i = 0; i + 5 <= v.length; i += 5) {
@@ -928,7 +936,7 @@ export class MyDurableObject extends DurableObject {
 			const n = Math.floor(v[i] / 2), dmg = Math.abs(v[i + 1]), e = this.mobs.get(n);
 			if (!e || e.d || !(dmg > 0)) continue;
 			e.hp -= dmg;
-			if (e.hp <= 0) { e.hp = 0; e.d = 1; k.push([n, from, v[i + 1] < 0 ? -1 : 1]); h.delete(n); }
+			if (e.hp <= 0) { e.hp = 0; e.d = 1; e.at = Date.now(); k.push([n, from, v[i + 1] < 0 ? -1 : 1]); h.delete(n); }
 			else h.set(n, Math.round(e.hp));
 		}
 		if (h.size || k.length) this.tell(0, JSON.stringify({ t: "ms", h: [...h], k }));
