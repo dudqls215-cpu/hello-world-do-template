@@ -1,6 +1,7 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
 // (v20) 크리스마스 산타 처치: 로비 { t: "xsk" } → 서버 전체 경험치 +50% 1시간, 모두에게 { t: "xsk", u: 끝 시각, n: 잡은 사람 } · hi 에 xsb
+// (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
@@ -462,7 +463,7 @@ export class MyDurableObject extends DurableObject {
 			const a = ws.deserializeAttachment();
 			if (a && a.s && !a.lobby) who.push(a.u ? [a.id, a.s, a.nm, a.u] : [a.id, a.s]);
 		}
-		server.send(JSON.stringify({ t: "hi", id, cap: raid ? RAID_CAP : CAP, who, v: 9 }));
+		server.send(JSON.stringify({ t: "hi", id, cap: raid ? RAID_CAP : CAP, who, v: 9, mob: 1 })); // (v21) mob: 서버가 몬스터 체력·처치를 센다
 		if (wb) { this.wbTick(); try { server.send(this.wbState()); } catch (e) { /* closing */ } const r = this.wbResultFor(wu); if (r) try { server.send(r); } catch (e) { /* closing */ } }
 		return new Response(null, { status: 101, webSocket: client });
 	}
@@ -533,7 +534,11 @@ export class MyDurableObject extends DurableObject {
 		}
 		ws.serializeAttachment(at);
 		if (s) this.tell(at.id, JSON.stringify({ t: "s", id: at.id, ...s })); // (v6.3) 정리된 그대로(높이 y 포함)
-		else if (ev) this.tell(at.id, JSON.stringify({ t: "e", id: at.id, k: ev.k, v: ev.v })); // 사건은 기억하지 않고 전달만 한다
+		else if (ev && (ev.k === "mr" || ev.k === "md")) this.mobMsg(ev); // (v21) 몬스터 등록·방장이 직접 쓰러뜨림 — 서버만 받음(전달 안 함)
+		else if (ev) {
+			this.tell(at.id, JSON.stringify({ t: "e", id: at.id, k: ev.k, v: ev.v })); // 사건은 기억하지 않고 전달만 한다
+			if (ev.k === "mhs") this.mobHit(at.id, ev.v); // (v21) 몬스터 피해: 서버가 체력을 센다
+		}
 		else if (nm) this.tell(at.id, JSON.stringify({ t: "n", id: at.id, u: nm.u, n: nm.n }));
 	}
 
@@ -892,6 +897,41 @@ export class MyDurableObject extends DurableObject {
 	left(ws) {
 		const at = ws.deserializeAttachment();
 		if (at && !at.lobby) this.tell(at.id, JSON.stringify({ t: "bye", id: at.id }));
+		if (at && !at.lobby && this.mobs && !this.ctx.getWebSockets().some((o) => o !== ws && !(this.gone && this.gone.has(o)))) this.mobs = null; // (v21) 방이 비면 몬스터 체력 기록도 비움
+	}
+
+	// ───────── (v21, 12-17 사용자 "서버가 체력·처치만 맡기") 몬스터 체력·처치 ─────────
+	// 움직임은 방장 화면이 정하고, 체력과 '쓰러짐'은 서버가 센다. 기록은 메모리에만(방이 쉬다 깨면 비고, 방장이 5초마다 다시 등록)
+	// 게임 → 서버: { t:"e", k:"mr", v:[번호, 체력%10만, 체력/10만, 최대%10만, 최대/10만] ×2 } 등록 — 기록이 없거나 쓰러진 칸만 받음(살아 있으면 서버 값 유지)
+	//              { t:"e", k:"md", v:[번호…] } 방장이 직접 쓰러뜨림(서버 기록도 쓰러짐) · { t:"e", k:"mhs", v:[번호×2+강타, ±피해] ×6 } 피해(전과 같이 다른 사람에게도 전달)
+	// 서버 → 모두(보낸 사람 포함): { t:"ms", h:[[번호, 체력]…], k:[[번호, 쓰러뜨린 사람 번호, 방향]…] }
+	mobMsg(ev) {
+		if (!this.mobs) this.mobs = new Map();
+		const v = ev.v;
+		if (ev.k === "md") {
+			for (const n of v) { const e = this.mobs.get(n); if (e) { e.hp = 0; e.d = 1; } }
+			return;
+		}
+		for (let i = 0; i + 5 <= v.length; i += 5) {
+			const n = v[i], hp = Math.round(v[i + 1] + v[i + 2] * 100000), mx = Math.round(v[i + 3] + v[i + 4] * 100000);
+			if (!Number.isInteger(n) || n < 0 || n > 400 || !(mx > 0) || mx > 1e11 || !(hp > 0)) continue;
+			const e = this.mobs.get(n);
+			if (e && !e.d) continue;
+			if (!e && this.mobs.size >= 400) continue;
+			this.mobs.set(n, { hp: Math.min(hp, mx), mx, d: 0 });
+		}
+	}
+	mobHit(from, v) {
+		if (!this.mobs || !this.mobs.size) return;
+		const h = new Map(), k = [];
+		for (let i = 0; i + 2 <= v.length; i += 2) {
+			const n = Math.floor(v[i] / 2), dmg = Math.abs(v[i + 1]), e = this.mobs.get(n);
+			if (!e || e.d || !(dmg > 0)) continue;
+			e.hp -= dmg;
+			if (e.hp <= 0) { e.hp = 0; e.d = 1; k.push([n, from, v[i + 1] < 0 ? -1 : 1]); h.delete(n); }
+			else h.set(n, Math.round(e.hp));
+		}
+		if (h.size || k.length) this.tell(0, JSON.stringify({ t: "ms", h: [...h], k }));
 	}
 
 	// 보낸 사람(번호 from)을 뺀 방 안의 모두에게 보낸다
