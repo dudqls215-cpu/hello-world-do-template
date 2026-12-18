@@ -1,6 +1,7 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
 // (v20) 크리스마스 산타 처치: 로비 { t: "xsk" } → 서버 전체 경험치 +50% 1시간, 모두에게 { t: "xsk", u: 끝 시각, n: 잡은 사람 } · hi 에 xsb
+// (v23) 로비 { t: "oc" } → { t: "oc", n: 지금 접속한 플레이어 수 } (게임은 개발자 계정만 보여 줌)
 // (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
@@ -581,6 +582,16 @@ export class MyDurableObject extends DurableObject {
 			at.l = Math.max(1, Math.min(999, Math.floor(Number(m.l)) || 1)); // (v11) 99 → 999 (게임 v3.27·v3.58 때 남은 일)
 			at.at = m.w;
 			ws.serializeAttachment(at);
+			return;
+		}
+		if (m.t === "oc") { // (v23, 12-18 사용자) 지금 게임에 접속한 모든 플레이어 수 = 로비 연결 수(자기소개가 서버 규칙에 안 맞는 지역 맵 사람도 센다) (게임은 개발자 계정만 묻고 보여 준다)
+			let n = 0;
+			for (const o of this.ctx.getWebSockets()) {
+				if (this.gone && this.gone.has(o)) continue;
+				const a = o === ws ? at : o.deserializeAttachment();
+				if (a && a.lobby) n++;
+			}
+			try { ws.send(JSON.stringify({ t: "oc", n })); } catch (e) { /* closing */ }
 			return;
 		}
 		ws.serializeAttachment(at);
