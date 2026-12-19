@@ -17,6 +17,8 @@
 //      · 임시 비밀번호 발급 — 비밀번호를 잊은 플레이어용. 그 계정에 로그인돼 있던 기기는 모두 로그아웃되고, 캐릭터 저장은 그대로 남는다.
 //      관리자 키를 5번 틀리면 관리자 기능 전체가 10분 쉰다. ADMIN_KEY 가 없거나 12자보다 짧으면 관리자 기능은 꺼져 있다.
 //      게임이 읽는 버전 표시(첫 화면의 "(v9)", 접속 인사말의 v: 9)는 그대로 둔다 — 게임은 바뀐 것이 없다.
+// (v24, 12-19 사용자) 추천인: 계정마다 고유 코드 6자(방 'refs' 하나가 모두 기억). 계정 생성 때 { ref: 코드 } 를 넣으면 그 코드 주인에게 1명이 더해진다.
+//      POST /acct/ref {id,tok} → { ok, c: 내 코드, n: 내 코드를 넣고 만든 계정 수, by: 1|0 (나도 추천인 코드를 넣고 만들었나) }. 없는 코드면 계정 생성이 e:'ref' 로 실패.
 // (v9) 계정: POST https://<서버 주소>/acct/signup · login · load · save · logout (본문은 JSON 글). 아이디(영문 소문자·숫자 4~12자)와 비밀번호(4~32자).
 //      비밀번호는 저장하지 않는다 — 소금(salt)을 섞어 여러 번 해시한 값만 둔다. 로그인하면 열쇠(tok)를 주고, 그 뒤로는 열쇠로 저장을 읽고 쓴다(기기 5대까지).
 //      저장은 글 한 덩어리(6만 자까지)와 판 번호(rev). 내가 아는 판 번호가 서버와 다르면(다른 기기가 먼저 저장) 덮어쓰지 않고 서버의 것을 돌려준다.
@@ -71,6 +73,8 @@ const NAME = /^[가-힣a-zA-Z0-9]{1,12}$/; // (v4) 닉네임: 한글·영문·�
 const WHERE = /^[a-z0-9]{1,8}-[1-9]$/; // (v4) 어디 있는지: 장소 이름-방 번호 (예: lab-3)
 const ACCT_ID = /^[a-z0-9]{4,12}$/; // (v9) 계정 아이디
 const OLD_SAVE = '"pixelrpg.chars.v2":"'; // (v17) 옛 캐릭터 저장이 들어 있는 표시 (값이 글자일 때만)
+const REF_CH = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // (v24) 추천인 코드 글자 (헷갈리는 I O 0 1 뺌)
+const REF_RE = /^[A-Z0-9]{6}$/; // (v24) 추천인 코드 모양
 const ACCT_MAX = 60000; // (v9) 저장 한 덩어리의 최대 길이(글자)
 // (v13) 의뢰 게시판 [임시] 값
 const BD_DEV = "pixelia"; // 개발자 계정 아이디 (게임 DEV.id 와 같게)
@@ -346,6 +350,41 @@ export class MyDurableObject extends DurableObject {
 		return J({ ok: 0, e: "bad" });
 	}
 
+	// (v24) 추천인 방(refs) — 바깥에서는 못 부르고 계정 방이 { op: "use"|"me", id, c } 로 부른다
+	//   c:<코드> → 아이디 · i:<아이디> → { c: 내 코드, n: [내 코드로 만든 계정들], by: 나를 추천한 아이디 }
+	async refs(request) {
+		let m = null;
+		try { m = JSON.parse((await request.text()).slice(0, 500)); } catch (e) { return J({ ok: 0, e: "bad" }); }
+		if (!m || typeof m.id !== "string" || !ACCT_ID.test(m.id)) return J({ ok: 0, e: "id" });
+		const st = this.ctx.storage, me = async (id) => {
+			let r = (await st.get("i:" + id)) || { c: "", n: [], by: "" };
+			if (!r.c) {
+				for (let k = 0; k < 20 && !r.c; k++) {
+					const b = crypto.getRandomValues(new Uint8Array(6)), c = [...b].map((x) => REF_CH[x % REF_CH.length]).join("");
+					if (!(await st.get("c:" + c))) { r.c = c; await st.put("c:" + c, id); }
+				}
+				await st.put("i:" + id, r);
+			}
+			return r;
+		};
+		if (m.op === "use") {
+			const c = String(m.c || "").toUpperCase();
+			if (!REF_RE.test(c)) return J({ ok: 0, e: "ref" });
+			const owner = await st.get("c:" + c);
+			if (!owner || owner === m.id) return J({ ok: 0, e: "ref" });
+			const o = await me(owner);
+			if (!o.n.includes(m.id)) o.n.push(m.id);
+			await st.put("i:" + owner, o);
+			const r = await me(m.id);
+			r.by = owner;
+			await st.put("i:" + m.id, r);
+			return J({ ok: 1 });
+		}
+		if (m.op === "me") { const r = await me(m.id); return J({ ok: 1, c: r.c, n: r.n.length, by: r.by ? 1 : 0 }); }
+		return J({ ok: 0, e: "bad" });
+	}
+	refCall(body) { const ns = this.env.MY_DURABLE_OBJECT; return ns.get(ns.idFromName("refs"), { locationHint: PLACE }).fetch(new Request("https://room/refs", { method: "POST", body: JSON.stringify(body) })).then((r) => r.json()); }
+
 	// (v9) 계정: 만들기 · 로그인 · 읽기 · 저장 · 로그아웃
 	async acct(request, path) {
 		let m = null;
@@ -360,6 +399,11 @@ export class MyDurableObject extends DurableObject {
 		if (path === "/acct/signup") {
 			if (typeof m.pw !== "string" || m.pw.length < 4 || m.pw.length > 32) return J({ ok: 0, e: "pw" });
 			if (u) return J({ ok: 0, e: "taken" });
+			if (typeof m.ref === "string" && m.ref) { // (v24) 추천인 코드
+				let r = null;
+				try { r = await this.refCall({ op: "use", id: m.id, c: m.ref }); } catch (e) { return J({ ok: 0, e: "server" }); }
+				if (!r || !r.ok) return J({ ok: 0, e: "ref" });
+			}
 			const salt = rand(16), tok = rand(24);
 			u = { salt, h: await pwHash(m.pw, salt), toks: [await sha(tok)], rev: 0, data: null, at: now, fail: 0, lock: 0 };
 			await st.put(key, u);
@@ -385,6 +429,7 @@ export class MyDurableObject extends DurableObject {
 		}
 		if (!u || typeof m.tok !== "string" || !u.toks.includes(await sha(m.tok))) return J({ ok: 0, e: "auth" });
 		if (path === "/acct/load") return J({ ok: 1, rev: u.rev, data: u.data });
+		if (path === "/acct/ref") { try { return J(await this.refCall({ op: "me", id: m.id })); } catch (e) { return J({ ok: 0, e: "server" }); } } // (v24)
 		if (path === "/acct/who") return J({ ok: 1 }); // (v13) 열쇠 확인만 — 바깥에서는 못 부름(아래 export default 가 /board/ 에서만 부른다)
 		if (path === "/acct/save") {
 			if (typeof m.data !== "string" || m.data.length > ACCT_MAX) return J({ ok: 0, e: "big" });
@@ -411,6 +456,7 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname.startsWith("/admin-")) return this.admin(request, new URL(request.url).pathname); // (v10)
 		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
 		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
+		if (new URL(request.url).pathname === "/refs") return this.refs(request); // (v24) 추천인
 		if (new URL(request.url).pathname === "/wb-reset") { // (v14, 12-11 사용자) 개발자 계정이 여제를 다시 리젠 — 바깥에서는 못 부름(아래 /wbregen 이 개발자 확인 뒤 로비 방에만 부른다)
 			if (new URL(request.url).searchParams.get("b") === "fb") { // (v15) 에르딘
 				this.fbk = 0;
@@ -1133,7 +1179,7 @@ export default {
 		}
 		if (url.pathname.startsWith("/acct/")) { // (v9) 계정
 			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-			if (request.method !== "POST" || !/^\/acct\/(signup|login|load|save|logout)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
+			if (request.method !== "POST" || !/^\/acct\/(signup|login|load|save|logout|ref)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
 			if (!ns) return J({ ok: 0, e: "server" }, 500);
 			const body = (await request.text()).slice(0, ACCT_MAX + 2000);
 			const idm = /"id"\s*:\s*"([a-z0-9]{4,12})"/.exec(body);
