@@ -1,5 +1,6 @@
 // @ts-nocheck
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
+// (v25, 12-21 렉 줄이기) ?b=1 로 들어온 게임에게 소식을 0.05초씩 묶어 배열로 보냄(걷기 상태는 최신 것만) · hi 에 bt:1 · 몬스터 상태 묶음 이벤트 'mm'(숫자 168개·1400자까지) · 마을(train-2) 정원 24 [임시]
 // (v20) 크리스마스 산타 처치: 로비 { t: "xsk" } → 서버 전체 경험치 +50% 1시간, 모두에게 { t: "xsk", u: 끝 시각, n: 잡은 사람 } · hi 에 xsb
 // (v23) 로비 { t: "oc" } → { t: "oc", n: 지금 접속한 플레이어 수 } (게임은 개발자 계정만 보여 줌)
 // (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
@@ -45,7 +46,8 @@ import { DurableObject } from "cloudflare:workers";
 
 const RAID_CAP = 4; // (v7) 보스 레이드 방의 인원
 const RAID = /^[a-z0-9]{4,8}$/; // (v7) 레이드 방 번호
-const CAP = 12; // 방 하나에 들어갈 수 있는 사람 수. 꽉 차면 닫힘 코드 4001 로 돌려보내고, 게임이 다음 방을 찾는다
+const CAP = 12;
+const TOWN_CAP = 24; // (v25, 12-21 사용자 "마을맵은 최대인원 늘릴 수 없어?") [임시] 마을(train-2) 인원 — 방이 하나뿐이라 넘치면 혼자가 됨 // 방 하나에 들어갈 수 있는 사람 수. 꽉 차면 닫힘 코드 4001 로 돌려보내고, 게임이 다음 방을 찾는다
 const LOBBY_CAP = 400; // 로비에 동시에 접속할 수 있는 사람 수
 // (v11) 월드 보스: wss://<서버 주소>/ws/wb-1 … wb-9 (채널마다 보스 하나, 12명). 보스 체력은 서버가 센다. 아래 [임시] 값은 여기서만 바꾸면 된다
 const WB_TIMES = [[12, 30], [20, 30]]; // [임시] 소환 시각(한국 시간 시·분)
@@ -58,10 +60,12 @@ const WB_REGEN = 20000; // [임시] 분노 중 이만큼(ms)마다 부서진 부
 const WB_HITMAX = 3000000; // [임시] 메시지 하나의 최대 피해 (이보다 크면 잘라 셈)
 const WB_CAPX = 16; // 이미 싸운 사람(피해 기록 있음)이 죽고 다시 들어올 때는 12명이 차 있어도 여기까지 받아 준다
 const MAX_LEN = 160; // 받는 메시지의 최대 길이(글자)
+const MM_MAX = 168; // (v25) 몬스터 묶음 숫자 수
 const VFX_LEN = 1400; // (v19) 이펙트 묶음 { t: "v" } 만 이 길이까지 (숫자 160개)
 const STALE = 30000; // (v5) 방: 이만큼(ms) 소식이 없으면 유령으로 보고 닫는다 (게임은 6초마다 상태를 다시 보낸다)
 const LOBBY_STALE = 70000; // (v5) 로비: 게임이 25초마다 "p" 를 보낸다
 const MOB_KEEP = 300000; // (v22) [임시] 방이 빈 뒤 몬스터 기록을 기억하는 시간(ms)
+const BATCH_MS = 50; // (v25, 12-21 렉) [임시] 묶어 보내는 간격(ms): ?b=1 로 들어온 게임에게는 이 시간 동안 모인 소식을 배열 하나로 보낸다
 const MAX_RATE = 30; // 한 사람이 1초에 보낼 수 있는 메시지 수. 넘는 것은 버린다
 const CHAT_MAX = 40; // (v6) 채팅 글자 수
 const CHAT_GAP = 800; // (v6) 한 사람의 채팅 사이 최소 간격(ms)
@@ -124,8 +128,8 @@ function clean(m) {
 }
 
 // 숫자 목록: 6개 이하, 각각 ±100000 안, 소수 한 자리. 이상하면 null
-function nums(v) {
-	if (!Array.isArray(v) || v.length > 12) return null;
+function nums(v, max = 12) {
+	if (!Array.isArray(v) || v.length > max) return null;
 	const out = [];
 	for (const n of v) {
 		if (typeof n !== "number" || !Number.isFinite(n)) return null;
@@ -138,7 +142,7 @@ function nums(v) {
 function cleanEvent(m) {
 	if (!m || typeof m !== "object" || m.t !== "e") return null;
 	if (typeof m.k !== "string" || !/^[a-z]{1,6}$/.test(m.k)) return null;
-	const v = nums(m.v);
+	const v = nums(m.v, m.k === "mm" ? MM_MAX : 12); // (v25) 'mm': 몬스터 여러 마리 상태 묶음(7개씩 24마리까지)
 	return v ? { k: m.k, v } : null;
 }
 
@@ -491,14 +495,15 @@ export class MyDurableObject extends DurableObject {
 		}
 		if (lobby && !this.kind) { this.kind = "lobby"; await this.ctx.storage.put("kind", "lobby"); await this.wbNoteAlarm(); }
 		const back = wb && wu && this.wb && this.wb.d[wu] && here.length < WB_CAPX; // (v11) 이미 싸운 사람은 꽉 차도 들어온다
-		if (here.length >= (lobby ? LOBBY_CAP : raid ? RAID_CAP : CAP) && !back) {
+		const cap = lobby ? LOBBY_CAP : raid ? RAID_CAP : path === "/ws/train-2" ? TOWN_CAP : CAP;
+		if (here.length >= cap && !back) {
 			server.accept();
 			server.close(4001, "full");
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		this.ctx.acceptWebSocket(server); // 쉬는 동안에는 요금이 붙지 않는 방식(Hibernation)
 		const id = 1 + Math.floor(Math.random() * 2147483646);
-		server.serializeAttachment({ id, s: null, w: 0, n: 0, lobby, wb: wb ? 1 : 0, u: wu, nm: null, c: null, l: 0, at: null, lt: Date.now() });
+		server.serializeAttachment({ id, b: url0.searchParams.get("b") === "1" && !lobby ? 1 : 0, s: null, w: 0, n: 0, lobby, wb: wb ? 1 : 0, u: wu, nm: null, c: null, l: 0, at: null, lt: Date.now() });
 		if (lobby) {
 			const ww = wbWin(Date.now());
 			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk3")) || 0; // (v12) 오늘 여제가 잡혔나 · (v12.1, 12-10 사용자 "다시 리젠") 저장 이름 wbk → wbk2 → wbk3(20:30) 로 바꿔 그 전 처치 기록을 비움
@@ -512,7 +517,7 @@ export class MyDurableObject extends DurableObject {
 			const a = ws.deserializeAttachment();
 			if (a && a.s && !a.lobby) who.push(a.u ? [a.id, a.s, a.nm, a.u] : [a.id, a.s]);
 		}
-		server.send(JSON.stringify({ t: "hi", id, cap: raid ? RAID_CAP : CAP, who, v: 9, mob: 1 })); // (v21) mob: 서버가 몬스터 체력·처치를 센다
+		server.send(JSON.stringify({ t: "hi", id, cap, who, v: 9, mob: 1, bt: 1 })); // (v25) bt: 몬스터 묶음 'mm' 받음 // (v21) mob: 서버가 몬스터 체력·처치를 센다
 		if (this.mobs) { // (v22) 들어온 사람에게 몬스터 표: [번호, 체력, 죽은 지 몇 ms(살아 있으면 -1)]
 			const now = Date.now();
 			if (this.mobsEmpty && now - this.mobsEmpty > MOB_KEEP) this.mobs = null;
@@ -525,7 +530,7 @@ export class MyDurableObject extends DurableObject {
 
 	// 누군가의 상태나 사건이 왔다: 검사하고, (상태는) 기억해 두고, 같은 방의 다른 사람들에게 전달
 	async webSocketMessage(ws, message) {
-		if (typeof message !== "string" || message.length > (message.startsWith('{"t":"v"') ? VFX_LEN : MAX_LEN)) return;
+		if (typeof message !== "string" || message.length > (message.startsWith('{"t":"v"') || message.startsWith('{"t":"e","k":"mm"') ? VFX_LEN : MAX_LEN)) return;
 		const at = ws.deserializeAttachment();
 		if (!at) return;
 		at.lt = Date.now(); // (v5) 마지막으로 소식이 온 때
@@ -588,7 +593,7 @@ export class MyDurableObject extends DurableObject {
 			at.nm = nm.n;
 		}
 		ws.serializeAttachment(at);
-		if (s) this.tell(at.id, JSON.stringify({ t: "s", id: at.id, ...s })); // (v6.3) 정리된 그대로(높이 y 포함)
+		if (s) this.tell(at.id, JSON.stringify({ t: "s", id: at.id, ...s }), "s" + at.id + "|" + s.a + "|" + s.q); // (v25) 같은 동작 안에서 걷기만 바뀐 상태는 묶음 안에서 최신 것 하나만 // (v6.3) 정리된 그대로(높이 y 포함)
 		else if (ev && (ev.k === "mr" || ev.k === "md")) this.mobMsg(ev); // (v21) 몬스터 등록·방장이 직접 쓰러뜨림 — 서버만 받음(전달 안 함)
 		else if (ev) {
 			this.tell(at.id, JSON.stringify({ t: "e", id: at.id, k: ev.k, v: ev.v })); // 사건은 기억하지 않고 전달만 한다
@@ -1000,13 +1005,41 @@ export class MyDurableObject extends DurableObject {
 	}
 
 	// 보낸 사람(번호 from)을 뺀 방 안의 모두에게 보낸다
-	tell(from, text) {
+	// (v25, 12-21 렉) ?b=1 로 들어온 게임에게는 바로 보내지 않고 BATCH_MS 동안 모아 배열 하나로 보낸다(옛 게임은 전처럼 하나씩).
+	// key: 같은 key 가 묶음에 이미 있으면 그 자리를 새 글로 바꾼다(걷기 상태처럼 최신 것만 있으면 되는 것)
+	tell(from, text, key) {
+		let q = false;
 		for (const o of this.ctx.getWebSockets()) {
 			if (this.gone && this.gone.has(o)) continue;
 			const a = o.deserializeAttachment();
 			if (!a || a.id === from) continue;
+			if (a.b) { q = true; continue; }
 			try {
 				o.send(text);
+			} catch (e) {
+				// that connection is closing
+			}
+		}
+		if (!q) return;
+		if (!this.oq) { this.oq = []; this.oqk = new Map(); }
+		const i = key ? this.oqk.get(key) : undefined;
+		if (i !== undefined) this.oq[i][1] = text;
+		else { if (key) this.oqk.set(key, this.oq.length); this.oq.push([from, text]); }
+		if (!this.oqT) this.oqT = setTimeout(() => this.flushOut(), BATCH_MS);
+	}
+	flushOut() {
+		const Q = this.oq || [];
+		this.oq = []; this.oqk = new Map(); this.oqT = null;
+		if (!Q.length) return;
+		for (const o of this.ctx.getWebSockets()) {
+			if (this.gone && this.gone.has(o)) continue;
+			const a = o.deserializeAttachment();
+			if (!a || !a.b) continue;
+			const l = [];
+			for (const [f, t] of Q) if (f !== a.id) l.push(t);
+			if (!l.length) continue;
+			try {
+				o.send(l.length === 1 ? l[0] : "[" + l.join(",") + "]");
 			} catch (e) {
 				// that connection is closing
 			}
