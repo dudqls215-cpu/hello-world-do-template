@@ -2,6 +2,7 @@
 // 픽셀 RPG 방 서버 v13 — Cloudflare Workers + Durable Objects (무료 플랜)
 // (v25, 12-21 렉 줄이기) ?b=1 로 들어온 게임에게 소식을 0.05초씩 묶어 배열로 보냄(걷기 상태는 최신 것만) · hi 에 bt:1 · 몬스터 상태 묶음 이벤트 'mm'(숫자 168개·1400자까지) · 마을(train-2) 정원 24 [임시]
 // (v20) 크리스마스 산타 처치: 로비 { t: "xsk" } → 서버 전체 경험치 +50% 1시간, 모두에게 { t: "xsk", u: 끝 시각, n: 잡은 사람 } · hi 에 xsb
+// (v26, 12-22) 골렘·세계수 리젠: 처치 5분 뒤 확정
 // (v23) 로비 { t: "oc" } → { t: "oc", n: 지금 접속한 플레이어 수 } (게임은 개발자 계정만 보여 줌)
 // (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
@@ -215,19 +216,18 @@ export class MyDurableObject extends DurableObject {
 	}
 
 	// (v18) v5.00 공유 보스 방(boss5) — 바깥에서는 못 부르고 export default 가 { op: "get"|"defeat", area, gen } 로 부른다.
-	//   판정 간격 600~1800초 [임시] · 매 판정 30% · 살아 있는 동안 판정 멈춤 · 그 회차를 쓰러뜨린 뒤에만 다음 예약. 저장 "b5:<보스>" = { g 회차, a 살아 있음, d 다음 판정 시각 }
-	//   판정은 요청이 올 때 지난 판정을 순서대로 다 해 봄(알람 안 씀 — 방 알람은 다른 일에 씀). 한 방 안이라 한 번만 생김.
+	//   (v26, 12-22 사용자 "골렘·세계수도 5분") 쓰러진 뒤 5분이면 반드시 다시 나타남 (예전: 10~30분마다 30%). 저장 "b5:<보스>" = { g 회차, a 살아 있음, d 다시 나타날 시각 }
+	//   요청이 올 때 시각만 견줌(알람 안 씀 — 방 알람은 다른 일에 씀). 한 방 안이라 한 번만 생김.
 	async boss5(request) {
-		const B5 = { MapleBelfry: "golem", BlightHollow: "fwt" }, MIN = 600, MAX = 1800;
-		const later = (t) => t + (MIN + Math.floor(Math.random() * (MAX - MIN + 1))) * 1000;
+		const B5 = { MapleBelfry: "golem", BlightHollow: "fwt" }, BACK = 300000;
 		let o; try { o = await request.json(); } catch (e) { return J({ error: "body" }, 400); }
 		const id = B5[o.area]; if (!id) return J({ error: "area" }, 404);
-		const now = Date.now(); let st = (await this.ctx.storage.get("b5:" + id)) || { g: 0, a: 0, d: later(now) }, ch = !st.v;
+		const now = Date.now(); let st = (await this.ctx.storage.get("b5:" + id)) || { g: 0, a: 0, d: now + BACK }, ch = !st.v;
 		st.v = 1;
-		for (let n = 0; !st.a && st.d <= now && n < 500; n++) { ch = true; if (Math.random() < 0.3) { st.g++; st.a = 1; st.d = null; } else st.d = later(st.d); }
-		if (!st.a && st.d <= now) st.d = later(now);
+		if (!st.a && !(st.d <= now + BACK)) { st.d = now + BACK; ch = true; } // 예전 방식으로 길게 잡힌 예약은 5분으로 줄임
+		if (!st.a && st.d <= now) { st.g++; st.a = 1; st.d = null; ch = true; }
 		let ok = false;
-		if (o.op === "defeat") { if (st.a && st.g === o.gen) { st.a = 0; st.d = later(now); ok = true; ch = true; } }
+		if (o.op === "defeat") { if (st.a && st.g === o.gen) { st.a = 0; st.d = now + BACK; ok = true; ch = true; } }
 		if (ch) await this.ctx.storage.put("b5:" + id, st);
 		const pub = { world: "live", area: o.area, id, alive: !!st.a, generation: st.g, x: 960, y: 240 };
 		return J(o.op === "defeat" ? { ok, state: pub } : pub);
