@@ -411,6 +411,40 @@ export class MyDurableObject extends DurableObject {
 		return J({ ok: e ? 0 : 1, ...(e ? { e } : {}), n: a.n, st: a.d >= day ? 1 : 0, d: day, wk: a.wk, ms: a.ms, c: a.c, left: Math.ceil(((day + 1) * DAY - now - KST) / 1000) });
 	}
 
+	// (v28, 12-23 사용자) 방문·단계 집계 — 방 하나(stats). 아이디·이름·IP는 받지도 저장하지도 않는다.
+	//   방문자 = 기기(브라우저)에서 만든 무작위 번호. "v:<번호>" = { f: 처음 온 날, m: 지나온 단계(비트), p: 1 휴대폰, d: { 날(KST): 플레이 초 }, t: 마지막 시간 보고 }
+	async stats(request) {
+		let m = null;
+		try {
+			m = JSON.parse((await request.text()).slice(0, 500));
+		} catch (e) {
+			m = null;
+		}
+		if (!m || typeof m !== "object") return J({ ok: 0, e: "bad" });
+		const st = this.ctx.storage, now = Date.now(), day = Math.floor((now + KST) / DAY);
+		if (m.op === "sum") return J({ ok: 1, day, ...statSum([...(await st.list({ prefix: "v:" })).values()], day) });
+		if (typeof m.v !== "string" || !STAT_ID.test(m.v)) return J({ ok: 0, e: "bad" });
+		const key = "v:" + m.v;
+		let u = await st.get(key);
+		if (!u) {
+			const c = (await st.get("cnt")) || { d: day, n: 0 }; // 하루에 새로 받는 방문자 수 한도 (장난 막기)
+			if (c.d !== day) {
+				c.d = day;
+				c.n = 0;
+				for (const [k, o] of await st.list({ prefix: "v:" })) if (Math.max(...Object.keys(o.d).map(Number)) < day - STAT_KEEP) await st.delete(k);
+			}
+			if (++c.n > STAT_NEW) return J({ ok: 0, e: "full" });
+			await st.put("cnt", c);
+			u = { f: day, m: 0, p: m.p ? 1 : 0, d: {}, t: 0 };
+		}
+		const s = Math.max(0, Math.floor(Number(m.s)) || 0), max = u.t ? Math.min(180, Math.ceil((now - u.t) / 1000) + 5) : 90;
+		u.m |= Math.max(0, Math.floor(Number(m.m)) || 0) & STAT_MASK;
+		u.d[day] = Math.min(86400, (u.d[day] || 0) + Math.min(s, max));
+		if (s) u.t = now;
+		await st.put(key, u);
+		return J({ ok: 1 });
+	}
+
 	// (v9) 계정: 만들기 · 로그인 · 읽기 · 저장 · 로그아웃
 	async acct(request, path) {
 		let m = null;
@@ -484,6 +518,7 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
 		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
 		if (new URL(request.url).pathname === "/refs") return this.refs(request); // (v24) 추천인
+		if (new URL(request.url).pathname === "/stats") return this.stats(request); // (v28) 방문·단계 집계
 		if (new URL(request.url).pathname === "/wb-reset") { // (v14, 12-11 사용자) 개발자 계정이 여제를 다시 리젠 — 바깥에서는 못 부름(아래 /wbregen 이 개발자 확인 뒤 로비 방에만 부른다)
 			if (new URL(request.url).searchParams.get("b") === "fb") { // (v15) 에르딘
 				this.fbk = 0;
@@ -1072,10 +1107,26 @@ export class MyDurableObject extends DurableObject {
 
 // (v10) 관리자 화면과 관리자 요청
 const KST = 9 * 3600e3, DAY = 864e5, ATT_NEED = [3600, 3 * 3600, 5 * 3600, 10 * 3600], ATT_PING = 180; // (v27) 주간 플레이타임 칸(초) · 한 번에 더할 수 있는 최대 초
+// (v28) 방문·단계 집계. 단계 비트 번호 = STAT_STEP 순서 (게임의 stats.js 와 같아야 한다)
+const STAT_ID = /^[a-z0-9]{16}$/, STAT_NEW = 20000, STAT_KEEP = 60, STAT_STEP = ["게임 주소 열기", "로딩 끝(시작 화면)", "게임 시작 누름", "계정 만듦", "캐릭터 만듦", "마을 도착", "첫 퀘스트 받음", "숲 입구 도착", "슬라임 1마리 처치", "첫 퀘스트 완료", "튜토리얼 완료", "Lv10 달성"], STAT_DIE = 12, STAT_SKIP = 13, STAT_OLD = 14, STAT_MASK = (1 << 15) - 1;
+function statSum(all, day) {
+	const med = (a) => (a.length ? a.sort((x, y) => x - y)[a.length >> 1] : 0), days = [];
+	for (let d = day; d > day - 14; d--) {
+		const on = all.filter((u) => d in u.d), sec = on.map((u) => u.d[d]).filter((x) => x > 0), nw = all.filter((u) => u.f === d && !(u.m & (1 << STAT_OLD)));
+		if (!on.length) continue;
+		days.push({
+			d, on: on.length, play: sec.length, avg: sec.length ? Math.round(sec.reduce((a, b) => a + b, 0) / sec.length) : 0, med: med(sec),
+			nw: nw.length, phone: nw.filter((u) => u.p).length, step: STAT_STEP.map((_, i) => nw.filter((u) => u.m & (1 << i)).length),
+			die: nw.filter((u) => u.m & (1 << STAT_DIE)).length, skip: nw.filter((u) => u.m & (1 << STAT_SKIP)).length,
+			next: d < day ? nw.filter((u) => d + 1 in u.d).length : null,
+		});
+	}
+	return { step: STAT_STEP, days };
+}
 const ACCT_CH = "abcdefghijklmnopqrstuvwxyz0123456789"; // 계정 방 이름의 끝 글자 (acct-<아이디 첫 글자>)
 async function adminRoute(request, url, ns) {
 	if (url.pathname === "/admin" && request.method === "GET") return new Response(ADMIN_PAGE, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "referrer-policy": "no-referrer" } });
-	if (request.method !== "POST" || !/^\/admin\/(list|reset)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
+	if (request.method !== "POST" || !/^\/admin\/(list|reset|stats)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
 	if (!ns) return J({ ok: 0, e: "server" }, 500);
 	let m = null;
 	try {
@@ -1088,6 +1139,7 @@ async function adminRoute(request, url, ns) {
 	try {
 		const g = await call("admin", "/admin-gate", { key: m.key });
 		if (!g.ok) return J(g);
+		if (url.pathname === "/admin/stats") return J(await call("stats", "/stats", { op: "sum" })); // (v28)
 		if (url.pathname === "/admin/reset") {
 			if (typeof m.id !== "string" || !ACCT_ID.test(m.id)) return J({ ok: 0, e: "id" });
 			return J(await call("acct-" + m.id[0], "/admin-reset", { id: m.id }));
@@ -1119,11 +1171,12 @@ button.go{background:#7a2b2b}button:disabled{opacity:.5}
 .err{color:#ff8a80}table{width:100%;border-collapse:collapse;font-size:14px}td{padding:6px 4px;border-bottom:1px solid #2c2c36}
 .small{color:#888;font-size:13px}
 </style></head><body>
-<h1>Pixelia 관리자 <span class="small">서버 v10</span></h1>
+<h1>Pixelia 관리자 <span class="small">서버 v28</span></h1>
 <label for="k">관리자 키</label><input id="k" type="password" autocomplete="off">
 <label for="i">아이디</label><input id="i" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="12" placeholder="영문 소문자·숫자 4~12자">
 <button id="reset" class="go">임시 비밀번호 발급</button>
 <button id="list">아이디 목록 보기</button>
+<button id="stats">플레이어 통계 보기</button>
 <div id="out" class="small">관리자 키는 이 화면을 닫으면 지워져요.</div>
 <script>
 const $=(id)=>document.getElementById(id),out=$("out");
@@ -1131,7 +1184,7 @@ const ERR={key:"관리자 키가 틀렸어요.",off:"관리자 키가 아직 설
 function msg(t,err){out.className=err?"err":"";out.textContent=t;}
 function fail(r){let t=ERR[r.e]||("오류: "+r.e);if(r.e==="wait")t="관리자 키를 여러 번 틀려서 "+Math.ceil(r.s/60)+"분 뒤에 다시 할 수 있어요.";if(r.e==="key"&&r.left)t+=" (남은 기회 "+r.left+"번)";if(r.e==="key"&&r.left===0)t+=" 10분 동안 잠겼어요.";msg(t,1);}
 function when(t){if(!t)return"저장 없음";const d=new Date(t),p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes());}
-async function post(path,body){const b=[$("reset"),$("list")];b.forEach(x=>x.disabled=true);try{const r=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});return await r.json();}catch(e){return{ok:0,e:"server"};}finally{b.forEach(x=>x.disabled=false);}}
+async function post(path,body){const b=[$("reset"),$("list"),$("stats")];b.forEach(x=>x.disabled=true);try{const r=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});return await r.json();}catch(e){return{ok:0,e:"server"};}finally{b.forEach(x=>x.disabled=false);}}
 let armed="",armT=0;
 $("reset").onclick=async()=>{
  const id=$("i").value.trim().toLowerCase();$("i").value=id;
@@ -1152,6 +1205,16 @@ $("list").onclick=async()=>{
  const t=document.createElement("table");
  for(const [id,at,n] of r.l){const tr=t.insertRow();tr.insertCell().textContent=id;tr.insertCell().textContent=when(at);tr.insertCell().textContent="기기 "+n;tr.onclick=()=>{$("i").value=id;$("i").oninput();};}
  out.append(t);if(r.l.length)out.append("\\n아이디를 누르면 위 칸에 채워져요.");
+};
+$("stats").onclick=async()=>{
+ msg("불러오는 중…");const r=await post("/admin/stats",{key:$("k").value});
+ if(!r.ok)return fail(r);
+ out.className="";out.textContent=r.days.length?"":"아직 모인 자료가 없어요.";
+ const mm=(s)=>s<60?s+"초":Math.round(s/60)+"분",pc=(a,b)=>b?" ("+Math.round(100*a/b)+"%)":"";
+ for(const d of r.days){const x=new Date(d.d*864e5),h=document.createElement("b");h.textContent=(x.getUTCMonth()+1)+"월 "+x.getUTCDate()+"일"+(d.d===r.day?" (오늘)":"");out.append(h);
+  const t=document.createElement("table"),row=(a,b)=>{const tr=t.insertRow();tr.insertCell().textContent=a;tr.insertCell().textContent=b;};
+  row("접속한 기기",d.on);row("플레이시간 평균 · 중간값",mm(d.avg)+" · "+mm(d.med));row("처음 온 기기",d.nw+" (휴대폰 "+d.phone+")");
+  r.step.forEach((n,i)=>row("· "+n,d.step[i]+pc(d.step[i],d.nw)));row("· 첫 퀘스트 중 쓰러짐",d.die+pc(d.die,d.nw));row("· 튜토리얼 건너뜀",d.skip+pc(d.skip,d.nw));row("다음 날 다시 옴",d.next===null?"내일 알 수 있어요":d.next+pc(d.next,d.nw));out.append(t,"\\n");}
 };
 </script></body></html>`;
 
@@ -1232,6 +1295,22 @@ export default {
 				else if (request.method !== "GET") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: H });
 				const r = await ns.get(ns.idFromName("boss5"), { locationHint: PLACE }).fetch(new Request("https://room/boss5", { method: "POST", body: JSON.stringify({ op: bm[2] ? "defeat" : "get", area: bm[1], gen }) }));
 				return new Response(await r.text(), { status: r.status, headers: H });
+			}
+		}
+		if (url.pathname === "/stat") { // (v28) 방문·단계 집계 (게임이 보냄)
+			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+			if (request.method !== "POST" || !ns) return J({ ok: 0, e: "bad" }, 404);
+			let m = null;
+			try {
+				m = JSON.parse((await request.text()).slice(0, 300));
+			} catch (e) {
+				m = null;
+			}
+			if (!m || typeof m !== "object") return J({ ok: 0, e: "bad" });
+			try {
+				return await ns.get(ns.idFromName("stats"), { locationHint: PLACE }).fetch(new Request("https://room/stats", { method: "POST", body: JSON.stringify({ v: m.v, m: m.m, s: m.s, p: m.p }) })); // op 는 넘기지 않는다 (합계는 관리자만)
+			} catch (e) {
+				return J({ ok: 0, e: "server" }, 500);
 			}
 		}
 		if (url.pathname.startsWith("/acct/")) { // (v9) 계정
