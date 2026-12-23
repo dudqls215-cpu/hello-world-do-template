@@ -24,6 +24,8 @@
 // (v9) 계정: POST https://<서버 주소>/acct/signup · login · load · save · logout (본문은 JSON 글). 아이디(영문 소문자·숫자 4~12자)와 비밀번호(4~32자).
 //      비밀번호는 저장하지 않는다 — 소금(salt)을 섞어 여러 번 해시한 값만 둔다. 로그인하면 열쇠(tok)를 주고, 그 뒤로는 열쇠로 저장을 읽고 쓴다(기기 5대까지).
 //      저장은 글 한 덩어리(6만 자까지)와 판 번호(rev). 내가 아는 판 번호가 서버와 다르면(다른 기기가 먼저 저장) 덮어쓰지 않고 서버의 것을 돌려준다.
+// (v27, 12-23 사용자) 출석·주간 플레이타임: POST /acct/att {id,tok,op} → { ok, n: 도장 수(누적), st: 1|0 (오늘 찍었나), d: 오늘(KST 날짜 번호), wk: 주 번호(월요일 0시 KST), ms: 이번 주 플레이 초, c: 받은 칸(비트), left: 자정까지 초 }
+//      op: "get" 읽기 · "stamp" 오늘 도장 · "ping" { s: 지난번 뒤로 조작한 초 } · "claim" { k: 0~3 } 주간 칸 받기. 날짜·시간은 모두 서버 시계라 기기 날짜를 바꿔도 소용없다.
 //      계정은 방과 다른 Durable Object(acct-<아이디 첫 글자>)의 저장소에 둔다 — 방 이름(ROOMS)을 바꿔도 계정은 남는다.
 // 훈련장 방 하나가 Durable Object 하나다. 접속한 사람이 보낸 "내 상태"(위치·방향·직업·동작)를 같은 방의 다른 사람에게 전달만 한다.
 // 상태 말고 "작은 사건"(예: 적이 공격을 시작함, 허수아비가 맞음)도 전달한다: 이름 하나 + 숫자 몇 개. 무슨 뜻인지는 게임이 정하고, 서버는 모양만 검사한다.
@@ -389,6 +391,26 @@ export class MyDurableObject extends DurableObject {
 	}
 	refCall(body) { const ns = this.env.MY_DURABLE_OBJECT; return ns.get(ns.idFromName("refs"), { locationHint: PLACE }).fetch(new Request("https://room/refs", { method: "POST", body: JSON.stringify(body) })).then((r) => r.json()); }
 
+	// (v27) 출석·주간 플레이타임 — acct() 가 열쇠를 확인한 뒤에만 부른다
+	async att(m, now) {
+		const st = this.ctx.storage, key = "at:" + m.id, day = Math.floor((now + KST) / DAY), wk = Math.floor((day - 4) / 7); // 1970-01-05 = 월요일
+		const a = (await st.get(key)) || { n: 0, d: -1, wk, ms: 0, c: 0, lt: 0 };
+		if (a.wk !== wk) { a.wk = wk; a.ms = 0; a.c = 0; }
+		let e = "";
+		if (m.op === "stamp") {
+			if (a.d >= day) e = "done"; else { a.d = day; a.n++; }
+		} else if (m.op === "ping") {
+			const s = Math.max(0, Math.floor(Number(m.s)) || 0), max = a.lt ? Math.min(ATT_PING, Math.floor((now - a.lt) / 1000)) : 60; // 기기를 여러 대 켜도 실제 흐른 시간보다 많이 쌓이지 않는다
+			a.ms = Math.min(7 * 86400, a.ms + Math.min(s, Math.max(0, max)));
+			a.lt = now;
+		} else if (m.op === "claim") {
+			const k = Number(m.k);
+			if (!Number.isInteger(k) || k < 0 || k >= ATT_NEED.length) e = "bad"; else if (a.c & (1 << k)) e = "done"; else if (a.ms < ATT_NEED[k]) e = "time"; else a.c |= 1 << k;
+		} else if (m.op !== "get") e = "bad";
+		if (!e && m.op !== "get") await st.put(key, a);
+		return J({ ok: e ? 0 : 1, ...(e ? { e } : {}), n: a.n, st: a.d >= day ? 1 : 0, d: day, wk: a.wk, ms: a.ms, c: a.c, left: Math.ceil(((day + 1) * DAY - now - KST) / 1000) });
+	}
+
 	// (v9) 계정: 만들기 · 로그인 · 읽기 · 저장 · 로그아웃
 	async acct(request, path) {
 		let m = null;
@@ -434,6 +456,7 @@ export class MyDurableObject extends DurableObject {
 		if (!u || typeof m.tok !== "string" || !u.toks.includes(await sha(m.tok))) return J({ ok: 0, e: "auth" });
 		if (path === "/acct/load") return J({ ok: 1, rev: u.rev, data: u.data });
 		if (path === "/acct/ref") { try { return J(await this.refCall({ op: "me", id: m.id })); } catch (e) { return J({ ok: 0, e: "server" }); } } // (v24)
+		if (path === "/acct/att") return this.att(m, now); // (v27)
 		if (path === "/acct/who") return J({ ok: 1 }); // (v13) 열쇠 확인만 — 바깥에서는 못 부름(아래 export default 가 /board/ 에서만 부른다)
 		if (path === "/acct/save") {
 			if (typeof m.data !== "string" || m.data.length > ACCT_MAX) return J({ ok: 0, e: "big" });
@@ -1048,6 +1071,7 @@ export class MyDurableObject extends DurableObject {
 }
 
 // (v10) 관리자 화면과 관리자 요청
+const KST = 9 * 3600e3, DAY = 864e5, ATT_NEED = [3600, 3 * 3600, 5 * 3600, 10 * 3600], ATT_PING = 180; // (v27) 주간 플레이타임 칸(초) · 한 번에 더할 수 있는 최대 초
 const ACCT_CH = "abcdefghijklmnopqrstuvwxyz0123456789"; // 계정 방 이름의 끝 글자 (acct-<아이디 첫 글자>)
 async function adminRoute(request, url, ns) {
 	if (url.pathname === "/admin" && request.method === "GET") return new Response(ADMIN_PAGE, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "referrer-policy": "no-referrer" } });
@@ -1212,7 +1236,7 @@ export default {
 		}
 		if (url.pathname.startsWith("/acct/")) { // (v9) 계정
 			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-			if (request.method !== "POST" || !/^\/acct\/(signup|login|load|save|logout|ref)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
+			if (request.method !== "POST" || !/^\/acct\/(signup|login|load|save|logout|ref|att)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
 			if (!ns) return J({ ok: 0, e: "server" }, 500);
 			const body = (await request.text()).slice(0, ACCT_MAX + 2000);
 			const idm = /"id"\s*:\s*"([a-z0-9]{4,12})"/.exec(body);
