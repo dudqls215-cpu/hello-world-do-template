@@ -7,6 +7,9 @@
 // (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
+// (v29) 거래소: POST /market/list {v} → { ok, v, now, l: [[번호, 물건, 남은 개수, 개당 가격, 끝나는 시각, 내 것 1|0]] } (v 가 같으면 same:1) · /market/mine → { ok, live, log }
+//      /market/sell {op,it,c,p} · buy {op,n,c,p} · cancel {op,n} · claim {op,u} — 로그인 계정만. op = 요청 번호(같은 번호를 다시 보내면 다시 하지 않고 처음 답을 그대로 준다).
+//      물건·골드는 계정 저장(게임)에 있어서, 게임이 먼저 가방에서 빼고 op 를 적어 저장한 뒤에만 받는다(저장에 op 가 없으면 e:'save') → 끊겨도 복사·분실이 없다.
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
 // (v16) 탑 11~40층(방 번호 20~42)도 접속되게: train-1 … train-99 받음 (전엔 train-19까지라 얼음·사막·요정·해안·용암 층은 늘 혼자)
@@ -90,6 +93,9 @@ const BD_TI = 24, BD_TX = 300, BD_CM = 100, BD_CMN = 50; // 제목·본문·댓�
 const BD_GAP_P = 60000, BD_GAP_C = 10000; // 쿨타임(ms): 글 · 댓글 (계정마다)
 const BD_OWN_DEL = true; // 글쓴이가 자기 글·댓글을 지울 수 있나
 const BD_BAD = ["씨발", "시발", "ㅅㅂ", "ㅆㅂ", "병신", "ㅂㅅ", "좆", "개새끼", "니애미", "fuck", "shit"]; // [임시] 가리는 말(최소)
+// (v29, 12-26 사용자) 거래소 [임시] 값 — 게임 client/src/game/town/market-rules.js 의 MKV 와 같게
+const MK_FEE = 5, MK_CAP = 6, MK_LIFE = 86400000, MK_MAXP = 9999999, MK_STACK = 99, MK_ALL = 3000, MK_LOG = 30, MK_OPS = 40; // 수수료 % · 계정마다 판매 중 · 판매 시간 · 개당 최고가 · 한 번에 최대 개수 · 전체 매물 · 거래 내역 · 기억하는 요청 수
+const MK_OP = /^[a-z0-9]{12,24}$/, MK_IT = /^[a-z0-9_]{1,40}$/;
 const ADMIN_FAILS = 5; // (v10) 관리자 키를 이만큼 틀리면
 const ADMIN_LOCK = 600000; // (v10) 이만큼(ms) 관리자 기능을 쉰다
 const TEMP_CH = "abcdefghjkmnpqrstuvwxyz23456789"; // (v10) 임시 비밀번호 글자 (헷갈리는 i l o 0 1 뺌)
@@ -356,6 +362,100 @@ export class MyDurableObject extends DurableObject {
 		return J({ ok: 0, e: "bad" });
 	}
 
+	// (v29) 거래소 방(market) — 바깥에서는 못 부르고, export default 가 계정 열쇠를 확인한 뒤 { op, id, k, ... } 로 부른다
+	//   저장: "ml:<번호>" = { n, id 판매자, it, c 남은 개수, p 개당 가격, at, end } · "mu:<아이디>" = { log: [{ u, n, it, c, p, s: 2 정산 대기|3 끝남, k: sale|buy|cancel, at }], ops: [[op, 답]] } · "mseq"
+	async mkLoad() {
+		if (this.mk) return this.mk;
+		const m = await this.ctx.storage.list({ prefix: "ml:" });
+		this.mseq = (await this.ctx.storage.get("mseq")) || 0;
+		this.mkv = Date.now(); // 매물이 바뀔 때마다 +1 (방이 다시 깨어나도 예전 값과 안 겹치게 시각부터)
+		return (this.mk = new Map([...m.values()].map((l) => [l.n, l])));
+	}
+	async market(request) {
+		let m = null;
+		try {
+			m = JSON.parse(await request.text());
+		} catch (e) {
+			return J({ ok: 0, e: "bad" });
+		}
+		return this.ctx.blockConcurrencyWhile(() => this.marketOp(m)); // 한 번에 하나씩: 같은 물건을 둘이 동시에 못 산다
+	}
+	async marketOp(m) {
+		const L = await this.mkLoad(), st = this.ctx.storage, now = Date.now(), int = (v) => (Number.isSafeInteger(v) ? v : -1);
+		if (m.k === "list") {
+			if (m.v === this.mkv) return J({ ok: 1, v: this.mkv, now, same: 1 });
+			return J({ ok: 1, v: this.mkv, now, l: [...L.values()].filter((l) => l.end > now).sort((a, b) => b.n - a.n).map((l) => [l.n, l.it, l.c, l.p, l.end, l.id === m.id ? 1 : 0]) });
+		}
+		const key = "mu:" + m.id, U = (await st.get(key)) || { log: [], ops: [] };
+		if (m.k === "mine") return J({ ok: 1, now, live: [...L.values()].filter((l) => l.id === m.id).sort((a, b) => b.n - a.n).map((l) => ({ n: l.n, it: l.it, c: l.c, p: l.p, end: l.end })), log: U.log });
+		const old = U.ops.find((o) => o[0] === m.op);
+		if (old) return J(old[1]);
+		if (!m.has) return J({ ok: 0, e: "save" });
+		const put = {}, del = [];
+		const note = (r) => { this.mseq++; put.mseq = this.mseq; U.log.unshift({ u: this.mseq, at: now, ...r }); };
+		let r = { ok: 0, e: "bad" };
+		if (m.k === "sell") {
+			const c = int(m.c), p = int(m.p);
+			if (typeof m.it !== "string" || !MK_IT.test(m.it) || c < 1 || c > MK_STACK || p < 1 || p > MK_MAXP) r = { ok: 0, e: "bad" };
+			else if ([...L.values()].filter((l) => l.id === m.id).length >= MK_CAP) r = { ok: 0, e: "cap" };
+			else if ([...L.values()].filter((l) => l.end > now).length >= MK_ALL) r = { ok: 0, e: "full" };
+			else {
+				const l = { n: ++this.mseq, id: m.id, it: m.it, c, p, at: now, end: now + MK_LIFE };
+				put.mseq = this.mseq;
+				put["ml:" + l.n] = l;
+				L.set(l.n, l);
+				r = { ok: 1, n: l.n };
+			}
+		} else if (m.k === "buy") {
+			const l = L.get(int(m.n)), c = int(m.c);
+			if (!l || l.end <= now) r = { ok: 0, e: "gone" };
+			else if (l.id === m.id) r = { ok: 0, e: "own" };
+			else if (c < 1 || m.p !== l.p) r = { ok: 0, e: "bad" };
+			else if (c > l.c) r = { ok: 0, e: "less" };
+			else {
+				l.c -= c;
+				if (l.c) put["ml:" + l.n] = l;
+				else { L.delete(l.n); del.push("ml:" + l.n); }
+				const sk = "mu:" + l.id, V = (await st.get(sk)) || { log: [], ops: [] };
+				const w = V.log.find((x) => x.k === "sale" && x.s === 2 && x.n === l.n); // 같은 매물이 나눠 팔리면 한 줄로 모은다
+				if (w) { w.c += c; w.at = now; } else V.log.unshift({ u: ++this.mseq, at: now, n: l.n, it: l.it, c, p: l.p, s: 2, k: "sale" });
+				this.mkTrim(V);
+				put[sk] = V;
+				note({ n: l.n, it: l.it, c, p: l.p, s: 3, k: "buy" });
+				r = { ok: 1, it: l.it, c, g: 0 };
+			}
+		} else if (m.k === "cancel") {
+			const l = L.get(int(m.n));
+			if (!l || l.id !== m.id) r = { ok: 0, e: "gone" };
+			else {
+				L.delete(l.n);
+				del.push("ml:" + l.n);
+				note({ n: l.n, it: l.it, c: l.c, p: l.p, s: 3, k: "cancel" });
+				r = { ok: 1, it: l.it, c: l.c, g: 0 };
+			}
+		} else if (m.k === "claim") {
+			let g = 0;
+			for (const x of U.log) if (x.s === 2 && (!m.u || x.u === m.u) && g + x.c * x.p <= int(m.max)) { // max: 게임이 더 들 수 있는 골드 (한도를 넘으면 다음에)
+				g += x.c * x.p - Math.floor((x.c * x.p * MK_FEE) / 100);
+				x.s = 3;
+			}
+			r = g ? { ok: 1, g } : { ok: 0, e: "none" };
+		}
+		if (Object.keys(put).length > 0 || del.length) this.mkv++;
+		U.ops = [[m.op, r], ...U.ops].slice(0, MK_OPS);
+		this.mkTrim(U);
+		put[key] = U;
+		await st.transaction(async (t) => { // 매물 · 판매자 · 구매자를 한꺼번에
+			await t.put(put);
+			if (del.length) await t.delete(del);
+		});
+		return J(r);
+	}
+	mkTrim(U) { // 내역은 최근 것만. 아직 안 받은 정산(s 2)은 지우지 않는다
+		let k = 0;
+		U.log = U.log.filter((x) => x.s === 2 || ++k <= MK_LOG);
+	}
+
 	// (v24) 추천인 방(refs) — 바깥에서는 못 부르고 계정 방이 { op: "use"|"me", id, c } 로 부른다
 	//   c:<코드> → 아이디 · i:<아이디> → { c: 내 코드, n: [내 코드로 만든 계정들], by: 나를 추천한 아이디 }
 	async refs(request) {
@@ -491,7 +591,7 @@ export class MyDurableObject extends DurableObject {
 		if (path === "/acct/load") return J({ ok: 1, rev: u.rev, data: u.data });
 		if (path === "/acct/ref") { try { return J(await this.refCall({ op: "me", id: m.id })); } catch (e) { return J({ ok: 0, e: "server" }); } } // (v24)
 		if (path === "/acct/att") return this.att(m, now); // (v27)
-		if (path === "/acct/who") return J({ ok: 1 }); // (v13) 열쇠 확인만 — 바깥에서는 못 부름(아래 export default 가 /board/ 에서만 부른다)
+		if (path === "/acct/who") return J({ ok: 1, has: typeof m.op === "string" && MK_OP.test(m.op) && typeof u.data === "string" && u.data.includes(m.op) ? 1 : 0 }); // (v13) 열쇠 확인만 — 바깥에서는 못 부름(아래 export default 가 /board/ 에서만 부른다)
 		if (path === "/acct/save") {
 			if (typeof m.data !== "string" || m.data.length > ACCT_MAX) return J({ ok: 0, e: "big" });
 			if (u.data !== null && Math.floor(Number(m.rev)) !== u.rev) return J({ ok: 0, e: "conflict", rev: u.rev, data: u.data });
@@ -516,6 +616,7 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname.startsWith("/acct/")) return this.acct(request, new URL(request.url).pathname);
 		if (new URL(request.url).pathname.startsWith("/admin-")) return this.admin(request, new URL(request.url).pathname); // (v10)
 		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
+		if (new URL(request.url).pathname === "/market-op") return this.market(request); // (v29) 거래소
 		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
 		if (new URL(request.url).pathname === "/refs") return this.refs(request); // (v24) 추천인
 		if (new URL(request.url).pathname === "/stats") return this.stats(request); // (v28) 방문·단계 집계
@@ -1264,6 +1365,28 @@ export default {
 			}
 			try {
 				return await ns.get(ns.idFromName("board"), { locationHint: PLACE }).fetch(new Request("https://room/board-op", { method: "POST", body: JSON.stringify(o) }));
+			} catch (e) {
+				return J({ ok: 0, e: "server" }, 500);
+			}
+		}
+		if (url.pathname.startsWith("/market/")) { // (v29) 거래소
+			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+			const mm = /^\/market\/(list|mine|sell|buy|cancel|claim)$/.exec(url.pathname);
+			if (request.method !== "POST" || !mm || !ns) return J({ ok: 0, e: "bad" }, 404);
+			let m = null;
+			try {
+				m = JSON.parse((await request.text()).slice(0, 1000));
+			} catch (e) {
+				return J({ ok: 0, e: "bad" });
+			}
+			if (!m || typeof m !== "object") return J({ ok: 0, e: "bad" });
+			const k = mm[1], write = k !== "list" && k !== "mine";
+			if (typeof m.id !== "string" || !ACCT_ID.test(m.id) || typeof m.tok !== "string" || m.tok.length > 64) return J({ ok: 0, e: "auth" });
+			if (write && (typeof m.op !== "string" || !MK_OP.test(m.op))) return J({ ok: 0, e: "bad" });
+			try {
+				const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok, op: write ? m.op : undefined }) }))).json();
+				if (!w || !w.ok) return J({ ok: 0, e: "auth" });
+				return await ns.get(ns.idFromName("market"), { locationHint: PLACE }).fetch(new Request("https://room/market-op", { method: "POST", body: JSON.stringify({ k, id: m.id, has: w.has, op: m.op, v: m.v, it: m.it, c: m.c, p: m.p, n: m.n, u: m.u, max: m.max }) }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
 			}
