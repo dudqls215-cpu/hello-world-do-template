@@ -20,5 +20,15 @@
 	},
 	"observability": {
 		"enabled": true
+	},
+	"previews": {
+		"durable_objects": {
+			"bindings": [
+				{
+					"class_name": "MyDurableObject",
+					"name": "MY_DURABLE_OBJECT"
+				}
+			]
+		}
 	}
 }
