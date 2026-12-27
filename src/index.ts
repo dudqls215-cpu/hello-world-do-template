@@ -7,14 +7,15 @@
 // (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
+// (v30, 12-27 사용자) 월드 보스가 더 자주: 베일리아 하루 1번 → 6시간 칸(한국 03·09·15·21시) · 에르딘 6시간 → 3시간 칸(한국 0시부터 3시간마다). 게임 v6.13 의 WBSLOT · FBSLOT 과 같은 값이라야 처치가 기록된다 → 둘을 같이 올릴 것
 // (v29) 거래소: POST /market/list {v} → { ok, v, now, l: [[번호, 물건, 남은 개수, 개당 가격, 끝나는 시각, 내 것 1|0]] } (v 가 같으면 same:1) · /market/mine → { ok, live, log }
 //      /market/sell {op,it,c,p} · buy {op,n,c,p} · cancel {op,n} · claim {op,u} — 로그인 계정만. op = 요청 번호(같은 번호를 다시 보내면 다시 하지 않고 처음 답을 그대로 준다).
 //      물건·골드는 계정 저장(게임)에 있어서, 게임이 먼저 가방에서 빼고 op 를 적어 저장한 뒤에만 받는다(저장에 op 가 없으면 e:'save') → 끊겨도 복사·분실이 없다.
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
 // (v16) 탑 11~40층(방 번호 20~42)도 접속되게: train-1 … train-99 받음 (전엔 train-19까지라 얼음·사막·요정·해안·용암 층은 늘 혼자)
-// (v15) 월드 보스 '에르딘' 처치 기록도 서버 전체(로비 fbx {s: 6시간 칸} → fbk1 저장·모두에게 알림, hi에 fbk) · /wbregen {b:"fb"} 이면 에르딘 리젠({ t: "fbz" })
-// (v12) 로비: 월드 보스 '타락한 여제' 처치일 wbx(서버 전체, 매일 한국 09:00 다시 열림)
+// (v15) 월드 보스 '에르딘' 처치 기록도 서버 전체(로비 fbx {s: 3시간 칸} → fbk1 저장·모두에게 알림, hi에 fbk) · /wbregen {b:"fb"} 이면 에르딘 리젠({ t: "fbz" })
+// (v12) 로비: 월드 보스 '타락한 여제' 처치 칸 wbx {d: 6시간 칸} (서버 전체, 한국 03·09·15·21시에 다시 열림)
 // (v11) 월드 보스 채널 wb-1…9: 보스 체력(부위 4·핵)·분노 재생·기여도 순위를 서버가 센다. 시간표(12:30·20:30 한국 시간 [임시]) 동안만 열린다, 30분. 로비에 소환 10분 전·시작 알림.
 //      같은 때 남은 일 정리: 로비 장소 이름에 숫자 허용(ice5-1 등), 레벨 표시 999까지, 아레나(1:1) 레이드 방.
 // (v10) 관리자: https://<서버 주소>/admin 을 열면 관리자 화면. 관리자 키(Cloudflare 비밀 값 ADMIN_KEY)를 넣고
@@ -56,6 +57,7 @@ const CAP = 12;
 const TOWN_CAP = 24; // (v25, 12-21 사용자 "마을맵은 최대인원 늘릴 수 없어?") [임시] 마을(train-2) 인원 — 방이 하나뿐이라 넘치면 혼자가 됨 // 방 하나에 들어갈 수 있는 사람 수. 꽉 차면 닫힘 코드 4001 로 돌려보내고, 게임이 다음 방을 찾는다
 const LOBBY_CAP = 400; // 로비에 동시에 접속할 수 있는 사람 수
 // (v11) 월드 보스: wss://<서버 주소>/ws/wb-1 … wb-9 (채널마다 보스 하나, 12명). 보스 체력은 서버가 센다. 아래 [임시] 값은 여기서만 바꾸면 된다
+const WB_SLOT = 6 * 3600e3, FB_SLOT = 3 * 3600e3; // (v30) 베일리아(wbx) · 에르딘(fbx) 출현 칸 길이. 한국 시간 03·09·15·21시 / 0·3·6…21시에 새 칸이 시작된다
 const WB_TIMES = [[12, 30], [20, 30]]; // [임시] 소환 시각(한국 시간 시·분)
 const WB_LEN = 30 * 60000; // 제한 시간 30분 (12-10 사용자)
 const WB_NOTE = 10 * 60000; // [임시] 소환 10분 전에 로비 모두에게 알림
@@ -666,9 +668,9 @@ export class MyDurableObject extends DurableObject {
 		if (lobby) {
 			const ww = wbWin(Date.now());
 			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk3")) || 0; // (v12) 오늘 여제가 잡혔나 · (v12.1, 12-10 사용자 "다시 리젠") 저장 이름 wbk → wbk2 → wbk3(20:30) 로 바꿔 그 전 처치 기록을 비움
-			if (this.fbk === undefined) this.fbk = (await this.ctx.storage.get("fbk1")) || 0; // (v15) 에르딘을 잡은 6시간 칸 번호
+			if (this.fbk === undefined) this.fbk = (await this.ctx.storage.get("fbk1")) || 0; // (v15) 에르딘을 잡은 3시간 칸 번호
 			if (this.xsb === undefined) this.xsb = (await this.ctx.storage.get("xsb1")) || null; // (v20) 산타 버프 [끝 시각, 잡은 사람]
-			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk, xsb: this.xsb ? [this.xsb[0], this.xsb[1]] : null })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 날(UTC 날짜 번호)
+			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk, xsb: this.xsb ? [this.xsb[0], this.xsb[1]] : null })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 6시간 칸 번호
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const who = [];
@@ -767,16 +769,16 @@ export class MyDurableObject extends DurableObject {
 	//   { t: "d", to, k, v, s }      번호 to 인 사람에게 쪽지 → 그 사람에게 { t: "d", from, n, c, l, w, k, v, s }. 없으면 나에게 { t: "nf", to, k }
 	lobbyMessage(ws, at, m) {
 		if (!m || typeof m !== "object") return;
-		if (m.t === "fbx") { // (v15, 12-11 사용자) 월드 보스 '에르딘' 처치: 서버 전체에서 다음 한국 03·09·15·21시(= 6시간 칸)까지 닫힌다
-			const s = Math.floor(Date.now() / 21600000);
+		if (m.t === "fbx") { // (v15, 12-11 사용자) 월드 보스 '에르딘' 처치: 서버 전체에서 다음 3시간 칸까지 닫힌다 (v30, 그 전에는 6시간)
+			const s = Math.floor(Date.now() / FB_SLOT);
 			if (m.s !== s || this.fbk === s) return;
 			this.fbk = s;
 			this.ctx.storage.put("fbk1", s);
 			this.tell(0, JSON.stringify({ t: "fbx", s }));
 			return;
 		}
-		if (m.t === "wbx") { // (v12) 월드 보스 '타락한 여제' 처치: 서버 전체에서 다음 날 한국 09:00(= UTC 00:00)까지 닫힌다 (12-10 사용자)
-			const d = Math.floor(Date.now() / 86400000);
+		if (m.t === "wbx") { // (v12) 월드 보스 '타락한 여제' 처치: 서버 전체에서 다음 6시간 칸(한국 03·09·15·21시)까지 닫힌다 (v30, 그 전에는 다음 날 09:00)
+			const d = Math.floor(Date.now() / WB_SLOT);
 			if (m.d !== d || this.wbk === d) return;
 			this.wbk = d;
 			this.ctx.storage.put("wbk3", d);
