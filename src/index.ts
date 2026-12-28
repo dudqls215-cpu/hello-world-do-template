@@ -8,6 +8,9 @@
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
 // (v30, 12-27 사용자) 월드 보스가 더 자주: 베일리아 하루 1번 → 6시간 칸(한국 03·09·15·21시) · 에르딘 6시간 → 3시간 칸(한국 0시부터 3시간마다). 게임 v6.13 의 WBSLOT · FBSLOT 과 같은 값이라야 처치가 기록된다 → 둘을 같이 올릴 것
+// (v31, 12-28 사용자) 마을 눈사람 기부: POST /snow/state {id,tok} · /snow/give {id,tok,op,c,n,a} — 로그인 계정만. 거래소처럼 눈송이를 먼저 빼고 op 를 적어 저장한 뒤에만 받고, 같은 op 는 다시 세지 않는다.
+//      → { ok, c: 받은 개수(남은 목표까지만), now, to, goals, tot, st: 단계, mine, rank, win: 10단계를 채운 순간의 내 순위(1~3) 또는 0, top: [[이름, 그림, 개수, 나 1|0]] }
+//      단계는 로비가 모두에게 { t:"snw", st, to, n: 단계를 올린 사람 } 으로 알리고 hi 에 snw: [단계, 끝나는 시각]
 // (v29) 거래소: POST /market/list {v} → { ok, v, now, l: [[번호, 물건, 남은 개수, 개당 가격, 끝나는 시각, 내 것 1|0]] } (v 가 같으면 same:1) · /market/mine → { ok, live, log }
 //      /market/sell {op,it,c,p} · buy {op,n,c,p} · cancel {op,n} · claim {op,u} — 로그인 계정만. op = 요청 번호(같은 번호를 다시 보내면 다시 하지 않고 처음 답을 그대로 준다).
 //      물건·골드는 계정 저장(게임)에 있어서, 게임이 먼저 가방에서 빼고 op 를 적어 저장한 뒤에만 받는다(저장에 op 가 없으면 e:'save') → 끊겨도 복사·분실이 없다.
@@ -98,6 +101,9 @@ const BD_BAD = ["씨발", "시발", "ㅅㅂ", "ㅆㅂ", "병신", "ㅂㅅ", "좆
 // (v29, 12-26 사용자) 거래소 [임시] 값 — 게임 client/src/game/town/market-rules.js 의 MKV 와 같게
 const MK_FEE = 5, MK_CAP = 6, MK_LIFE = 86400000, MK_MAXP = 9999999, MK_STACK = 99, MK_ALL = 3000, MK_LOG = 30, MK_OPS = 40; // 수수료 % · 계정마다 판매 중 · 판매 시간 · 개당 최고가 · 한 번에 최대 개수 · 전체 매물 · 거래 내역 · 기억하는 요청 수
 const MK_OP = /^[a-z0-9]{12,24}$/, MK_IT = /^[a-z0-9_]{1,40}$/;
+// (v31, 12-28 사용자) 마을 눈사람 [임시] 값: 단계마다 필요한 마을 누적 눈송이 · 끝나는 시각(1월 7일 24시 KST) · 한 번에 최대 개수. 게임은 이 숫자를 받아서 보여 줌
+const SN_GOAL = [500, 1500, 3500, 7000, 10000, 15000, 20000, 27000, 35000, 50000], SN_TO = Date.UTC(2027, 0, 7, 15), SN_MAX = 9999, SN_OPS = 12;
+const snStage = (t) => SN_GOAL.filter((g) => t >= g).length;
 const ADMIN_FAILS = 5; // (v10) 관리자 키를 이만큼 틀리면
 const ADMIN_LOCK = 600000; // (v10) 이만큼(ms) 관리자 기능을 쉰다
 const TEMP_CH = "abcdefghjkmnpqrstuvwxyz23456789"; // (v10) 임시 비밀번호 글자 (헷갈리는 i l o 0 1 뺌)
@@ -373,6 +379,73 @@ export class MyDurableObject extends DurableObject {
 		this.mkv = Date.now(); // 매물이 바뀔 때마다 +1 (방이 다시 깨어나도 예전 값과 안 겹치게 시각부터)
 		return (this.mk = new Map([...m.values()].map((l) => [l.n, l])));
 	}
+	// (v31) 마을 눈사람 방(snow): "sn:T" = { tot, at: [단계마다 채운 시각], win: [10단계 때 1~3위 아이디] } · "su:<아이디>" = { c 기부 합, n 이름, a 그림, t 마지막 기부 시각, ops: [[op, 받은 개수]] }
+	async snow(request) {
+		let m = null;
+		try {
+			m = JSON.parse(await request.text());
+		} catch (e) {
+			return J({ ok: 0, e: "bad" });
+		}
+		return this.ctx.blockConcurrencyWhile(() => this.snowOp(m));
+	}
+	async snowOp(m) {
+		const st = this.ctx.storage, now = Date.now();
+		if (!this.sn) this.sn = { T: (await st.get("sn:T")) || { tot: 0, at: [], win: [] }, P: new Map([...(await st.list({ prefix: "su:" }))].map(([k, v]) => [k.slice(3), v])) };
+		const { T, P } = this.sn, cap = SN_GOAL[SN_GOAL.length - 1];
+		const order = () => [...P].filter(([, u]) => u.c > 0).sort((a, b) => b[1].c - a[1].c || a[1].t - b[1].t); // 같으면 먼저 채운 사람이 위
+		const pub = (o) => {
+			const L = order(), i = L.findIndex(([id]) => id === m.id);
+			return J({ ...o, now, to: SN_TO, goals: SN_GOAL, tot: T.tot, st: snStage(T.tot), mine: i < 0 ? 0 : L[i][1].c, rank: i + 1, win: T.win.indexOf(m.id) + 1, top: L.slice(0, 3).map(([id, u]) => [u.n, u.a, u.c, id === m.id ? 1 : 0]) });
+		};
+		let up = "";
+		if (m.k === "give") {
+			const u = P.get(m.id) || { c: 0, n: "", a: "", t: 0, ops: [] }, old = u.ops.find((o) => o[0] === m.op);
+			if (old) return pub({ ok: 1, c: old[1] });
+			if (!m.has) return J({ ok: 0, e: "save" });
+			if (!Number.isSafeInteger(m.c) || m.c < 1 || m.c > SN_MAX) return J({ ok: 0, e: "bad" });
+			if (now >= SN_TO) return pub({ ok: 0, e: "end" });
+			const c = Math.min(m.c, cap - T.tot);
+			if (c < 1) return pub({ ok: 0, e: "full" });
+			const was = snStage(T.tot), U = { c: u.c + c, n: NAME.test(m.n) ? m.n : u.n || "모험가", a: /^[a-z0-9_]{1,24}$/.test(m.a) ? m.a : u.a, t: now, ops: [[m.op, c], ...u.ops].slice(0, SN_OPS) }, N = { tot: T.tot + c, at: T.at.slice(), win: T.win };
+			for (let i = was; i < snStage(N.tot); i++) N.at[i] = now;
+			P.set(m.id, U);
+			if (N.tot >= cap && !N.win.length) N.win = order().slice(0, 3).map(([id]) => id); // 10단계를 채운 순간의 순위로 정함
+			try {
+				await st.put({ "sn:T": N, ["su:" + m.id]: U }); // 한꺼번에
+			} catch (e) {
+				this.sn = null; // 저장이 안 됐으면 다음에 저장된 것부터 다시 읽음
+				throw e;
+			}
+			Object.assign(T, N);
+			if (snStage(T.tot) > was) up = U.n;
+			await this.snowTell(up);
+			return pub({ ok: 1, c });
+		}
+		await this.snowTell("");
+		return pub({ ok: 1 });
+	}
+	async snowTell(n) { // 로비가 아는 단계가 다르면 알림 (못 닿으면 다음 요청 때 다시)
+		const s = snStage(this.sn.T.tot);
+		if (this.snTold === s) return;
+		try {
+			const ns = this.env.MY_DURABLE_OBJECT;
+			await ns.get(ns.idFromName(ROOMS + "lobby"), { locationHint: PLACE }).fetch(new Request("https://room/snow-tell", { method: "POST", body: JSON.stringify({ st: s, n }) }));
+			this.snTold = s;
+		} catch (e) {
+			// next time
+		}
+	}
+	async snowHear(request) { // 로비: 단계를 기억하고 바뀌었으면 모두에게
+		const m = await request.json();
+		if (this.snw === undefined) this.snw = (await this.ctx.storage.get("snw1")) || 0;
+		if (this.snw !== m.st) {
+			this.snw = m.st;
+			await this.ctx.storage.put("snw1", m.st);
+			this.tell(0, JSON.stringify({ t: "snw", st: m.st, to: SN_TO, n: m.n }));
+		}
+		return J({ ok: 1 });
+	}
 	async market(request) {
 		let m = null;
 		try {
@@ -619,6 +692,8 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname.startsWith("/admin-")) return this.admin(request, new URL(request.url).pathname); // (v10)
 		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
 		if (new URL(request.url).pathname === "/market-op") return this.market(request); // (v29) 거래소
+		if (new URL(request.url).pathname === "/snow-op") return this.snow(request); // (v31) 마을 눈사람
+		if (new URL(request.url).pathname === "/snow-tell") return this.snowHear(request);
 		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
 		if (new URL(request.url).pathname === "/refs") return this.refs(request); // (v24) 추천인
 		if (new URL(request.url).pathname === "/stats") return this.stats(request); // (v28) 방문·단계 집계
@@ -670,7 +745,8 @@ export class MyDurableObject extends DurableObject {
 			if (this.wbk === undefined) this.wbk = (await this.ctx.storage.get("wbk3")) || 0; // (v12) 오늘 여제가 잡혔나 · (v12.1, 12-10 사용자 "다시 리젠") 저장 이름 wbk → wbk2 → wbk3(20:30) 로 바꿔 그 전 처치 기록을 비움
 			if (this.fbk === undefined) this.fbk = (await this.ctx.storage.get("fbk1")) || 0; // (v15) 에르딘을 잡은 3시간 칸 번호
 			if (this.xsb === undefined) this.xsb = (await this.ctx.storage.get("xsb1")) || null; // (v20) 산타 버프 [끝 시각, 잡은 사람]
-			server.send(JSON.stringify({ t: "hi", id, lobby: 1, v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk, xsb: this.xsb ? [this.xsb[0], this.xsb[1]] : null })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 6시간 칸 번호
+			if (this.snw === undefined) this.snw = (await this.ctx.storage.get("snw1")) || 0; // (v31) 마을 눈사람 단계
+			server.send(JSON.stringify({ t: "hi", id, lobby: 1, snw: [this.snw, SN_TO], v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk, xsb: this.xsb ? [this.xsb[0], this.xsb[1]] : null })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 6시간 칸 번호
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const who = [];
@@ -1389,6 +1465,28 @@ export default {
 				const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok, op: write ? m.op : undefined }) }))).json();
 				if (!w || !w.ok) return J({ ok: 0, e: "auth" });
 				return await ns.get(ns.idFromName("market"), { locationHint: PLACE }).fetch(new Request("https://room/market-op", { method: "POST", body: JSON.stringify({ k, id: m.id, has: w.has, op: m.op, v: m.v, it: m.it, c: m.c, p: m.p, n: m.n, u: m.u, max: m.max }) }));
+			} catch (e) {
+				return J({ ok: 0, e: "server" }, 500);
+			}
+		}
+		if (url.pathname.startsWith("/snow/")) { // (v31) 마을 눈사람 기부
+			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+			const sm = /^\/snow\/(state|give)$/.exec(url.pathname);
+			if (request.method !== "POST" || !sm || !ns) return J({ ok: 0, e: "bad" }, 404);
+			let m = null;
+			try {
+				m = JSON.parse((await request.text()).slice(0, 1000));
+			} catch (e) {
+				return J({ ok: 0, e: "bad" });
+			}
+			if (!m || typeof m !== "object") return J({ ok: 0, e: "bad" });
+			const give = sm[1] === "give";
+			if (typeof m.id !== "string" || !ACCT_ID.test(m.id) || typeof m.tok !== "string" || m.tok.length > 64) return J({ ok: 0, e: "auth" });
+			if (give && (typeof m.op !== "string" || !MK_OP.test(m.op))) return J({ ok: 0, e: "bad" });
+			try {
+				const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok, op: give ? m.op : undefined }) }))).json();
+				if (!w || !w.ok) return J({ ok: 0, e: "auth" });
+				return await ns.get(ns.idFromName("snow"), { locationHint: PLACE }).fetch(new Request("https://room/snow-op", { method: "POST", body: JSON.stringify({ k: sm[1], id: m.id, has: w.has, op: m.op, c: m.c, n: m.n, a: m.a }) }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
 			}
