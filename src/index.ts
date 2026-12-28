@@ -7,6 +7,8 @@
 // (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
 // (v18) v5.00 공유 보스: GET /api/boss/<지역> · POST /api/boss/<지역>/defeat {generation} — 고대 골렘(MapleBelfry)·오염된 세계수(BlightHollow). 방 'boss5' 하나가 모두의 상태를 가짐
+// (v32, 12-28 사용자 "NPC한테 말을 걸어서 소환") 공유 보스를 사람이 부름: POST /api/boss/<지역>/summon → { ok, state }. 쓰러진 뒤 5분이 지나야 됨. GET ?v=2(새 게임)는 때가 돼도 저절로 나오지 않고 { ready, wait(남은 ms) } 를 알려 줌.
+//      ?v=2 없이 묻는 옛 게임(새로고침 전)에게는 예전처럼 저절로 나타남.
 // (v30, 12-27 사용자) 월드 보스가 더 자주: 베일리아 하루 1번 → 6시간 칸(한국 03·09·15·21시) · 에르딘 6시간 → 3시간 칸(한국 0시부터 3시간마다). 게임 v6.13 의 WBSLOT · FBSLOT 과 같은 값이라야 처치가 기록된다 → 둘을 같이 올릴 것
 // (v31, 12-28 사용자) 마을 눈사람 기부: POST /snow/state {id,tok} · /snow/give {id,tok,op,c,n,a} — 로그인 계정만. 거래소처럼 눈송이를 먼저 빼고 op 를 적어 저장한 뒤에만 받고, 같은 op 는 다시 세지 않는다.
 //      → { ok, c: 받은 개수(남은 목표까지만), now, to, goals, tot, st: 단계, mine, rank, win: 10단계를 채운 순간의 내 순위(1~3) 또는 0, top: [[이름, 그림, 개수, 나 1|0]] }
@@ -241,12 +243,12 @@ export class MyDurableObject extends DurableObject {
 		const now = Date.now(); let st = (await this.ctx.storage.get("b5:" + id)) || { g: 0, a: 0, d: now + BACK }, ch = !st.v;
 		st.v = 1;
 		if (!st.a && !(st.d <= now + BACK)) { st.d = now + BACK; ch = true; } // 예전 방식으로 길게 잡힌 예약은 5분으로 줄임
-		if (!st.a && st.d <= now) { st.g++; st.a = 1; st.d = null; ch = true; }
-		let ok = false;
+		let ok = false; // (v32) 새 게임은 부를 때만(summon), 옛 게임(op "get")은 예전처럼 저절로
+		if (!st.a && st.d <= now && (o.op === "get" || o.op === "summon")) { st.g++; st.a = 1; st.d = null; ch = true; ok = o.op === "summon"; }
 		if (o.op === "defeat") { if (st.a && st.g === o.gen) { st.a = 0; st.d = now + BACK; ok = true; ch = true; } }
 		if (ch) await this.ctx.storage.put("b5:" + id, st);
-		const pub = { world: "live", area: o.area, id, alive: !!st.a, generation: st.g, x: 960, y: 240 };
-		return J(o.op === "defeat" ? { ok, state: pub } : pub);
+		const pub = { world: "live", area: o.area, id, alive: !!st.a, generation: st.g, x: 960, y: 240, summon: true, ready: !st.a && st.d <= now, wait: st.a ? 0 : Math.max(0, st.d - now) };
+		return J(o.op === "defeat" || o.op === "summon" ? { ok, state: pub } : pub);
 	}
 
 	// (v10) 관리자 — 바깥에서는 부를 수 없고, 아래 export default 가 키를 확인한 뒤에만 부른다
@@ -1509,14 +1511,15 @@ export default {
 				return J({ ok: 0, e: "server" }, 500);
 			}
 		}
-		{ const bm = /^\/api\/boss\/([A-Za-z]{1,20})(\/defeat)?$/.exec(url.pathname); // (v18) v5.00 공유 보스
+		{ const bm = /^\/api\/boss\/([A-Za-z]{1,20})(\/defeat|\/summon)?$/.exec(url.pathname); // (v18) v5.00 공유 보스
 			if (bm && ns) {
 				const H = { ...CORS, "access-control-allow-methods": "GET, POST, OPTIONS" };
 				if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: H });
 				let gen = null;
-				if (bm[2]) { if (request.method !== "POST") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: H }); const t = await request.text(); if (t.length > 200) return new Response(JSON.stringify({ error: "body" }), { status: 400, headers: H }); try { gen = JSON.parse(t).generation; } catch (e) { } if (!Number.isSafeInteger(gen)) return new Response(JSON.stringify({ error: "generation" }), { status: 400, headers: H }); }
+				if (bm[2] === "/summon") { if (request.method !== "POST") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: H }); }
+				else if (bm[2]) { if (request.method !== "POST") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: H }); const t = await request.text(); if (t.length > 200) return new Response(JSON.stringify({ error: "body" }), { status: 400, headers: H }); try { gen = JSON.parse(t).generation; } catch (e) { } if (!Number.isSafeInteger(gen)) return new Response(JSON.stringify({ error: "generation" }), { status: 400, headers: H }); }
 				else if (request.method !== "GET") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: H });
-				const r = await ns.get(ns.idFromName("boss5"), { locationHint: PLACE }).fetch(new Request("https://room/boss5", { method: "POST", body: JSON.stringify({ op: bm[2] ? "defeat" : "get", area: bm[1], gen }) }));
+				const r = await ns.get(ns.idFromName("boss5"), { locationHint: PLACE }).fetch(new Request("https://room/boss5", { method: "POST", body: JSON.stringify({ op: bm[2] ? bm[2].slice(1) : url.searchParams.get("v") === "2" ? "look" : "get", area: bm[1], gen }) }));
 				return new Response(await r.text(), { status: r.status, headers: H });
 			}
 		}
