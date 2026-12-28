@@ -15,6 +15,7 @@
 //      단계는 로비가 모두에게 { t:"snw", st, to, n: 단계를 올린 사람 } 으로 알리고 hi 에 snw: [단계, 끝나는 시각]
 // (v29) 거래소: POST /market/list {v} → { ok, v, now, l: [[번호, 물건, 남은 개수, 개당 가격, 끝나는 시각, 내 것 1|0]] } (v 가 같으면 same:1) · /market/mine → { ok, live, log }
 //      /market/sell {op,it,c,p} · buy {op,n,c,p} · cancel {op,n} · claim {op,u} — 로그인 계정만. op = 요청 번호(같은 번호를 다시 보내면 다시 하지 않고 처음 답을 그대로 준다).
+//      (v33) 젬 가격: 요청에 w:2 를 붙이는 새 게임만. sell·buy 의 z:1 = 가격이 젬, 목록 줄 끝(7번째) = 젬이면 1, claim 답의 z = 받는 젬. w 가 없는 옛 게임에는 젬 매물과 젬 거래를 아예 안 보내고(젬 가격을 골드로 읽으므로) 사지도 못한다.
 //      물건·골드는 계정 저장(게임)에 있어서, 게임이 먼저 가방에서 빼고 op 를 적어 저장한 뒤에만 받는다(저장에 op 가 없으면 e:'save') → 끊겨도 복사·분실이 없다.
 // (v13) 의뢰 게시판 글·댓글: POST /board/list · get · post · cmt · del. 쓰기·지우기는 로그인 계정만(열쇠를 계정 방에서 확인). 개발자 계정(pixelia)은 모든 글·댓글을 지울 수 있다.
 // (v14) POST /wbregen {id, tok}: 개발자 계정만 여제 처치 기록을 지우고 로비에 { t: "wbz" } — 모두 바로 다시 입장 가능
@@ -102,6 +103,7 @@ const BD_OWN_DEL = true; // 글쓴이가 자기 글·댓글을 지울 수 있나
 const BD_BAD = ["씨발", "시발", "ㅅㅂ", "ㅆㅂ", "병신", "ㅂㅅ", "좆", "개새끼", "니애미", "fuck", "shit"]; // [임시] 가리는 말(최소)
 // (v29, 12-26 사용자) 거래소 [임시] 값 — 게임 client/src/game/town/market-rules.js 의 MKV 와 같게
 const MK_FEE = 5, MK_CAP = 6, MK_LIFE = 86400000, MK_MAXP = 9999999, MK_STACK = 99, MK_ALL = 3000, MK_LOG = 30, MK_OPS = 40; // 수수료 % · 계정마다 판매 중 · 판매 시간 · 개당 최고가 · 한 번에 최대 개수 · 전체 매물 · 거래 내역 · 기억하는 요청 수
+const MK_MAXZ = 99999; // (v33) 젬으로 팔 때 개당 최고가 [임시]
 const MK_OP = /^[a-z0-9]{12,24}$/, MK_IT = /^[a-z0-9_]{1,40}$/;
 // (v31, 12-28 사용자) 마을 눈사람 [임시] 값: 단계마다 필요한 마을 누적 눈송이 · 끝나는 시각(1월 7일 24시 KST) · 한 번에 최대 개수. 게임은 이 숫자를 받아서 보여 줌
 const SN_GOAL = [500, 1500, 3500, 7000, 10000, 15000, 20000, 27000, 35000, 50000], SN_TO = Date.UTC(2027, 0, 7, 15), SN_MAX = 9999, SN_OPS = 12;
@@ -373,7 +375,7 @@ export class MyDurableObject extends DurableObject {
 	}
 
 	// (v29) 거래소 방(market) — 바깥에서는 못 부르고, export default 가 계정 열쇠를 확인한 뒤 { op, id, k, ... } 로 부른다
-	//   저장: "ml:<번호>" = { n, id 판매자, it, c 남은 개수, p 개당 가격, at, end } · "mu:<아이디>" = { log: [{ u, n, it, c, p, s: 2 정산 대기|3 끝남, k: sale|buy|cancel, at }], ops: [[op, 답]] } · "mseq"
+	//   저장: "ml:<번호>" = { n, id 판매자, it, c 남은 개수, p 개당 가격, at, end, z: 1 이면 가격이 젬 } · "mu:<아이디>" = { log: [{ u, n, it, c, p, s: 2 정산 대기|3 끝남, k: sale|buy|cancel, at }], ops: [[op, 답]] } · "mseq"
 	async mkLoad() {
 		if (this.mk) return this.mk;
 		const m = await this.ctx.storage.list({ prefix: "ml:" });
@@ -459,12 +461,13 @@ export class MyDurableObject extends DurableObject {
 	}
 	async marketOp(m) {
 		const L = await this.mkLoad(), st = this.ctx.storage, now = Date.now(), int = (v) => (Number.isSafeInteger(v) ? v : -1);
+		const zok = m.w === 2, z = zok && m.z === 1 ? 1 : 0, seen = (x) => zok || !x.z; // (v33) 젬 가격을 아는 게임인가 · 이 거래가 젬인가
 		if (m.k === "list") {
-			if (m.v === this.mkv) return J({ ok: 1, v: this.mkv, now, same: 1 });
-			return J({ ok: 1, v: this.mkv, now, l: [...L.values()].filter((l) => l.end > now).sort((a, b) => b.n - a.n).map((l) => [l.n, l.it, l.c, l.p, l.end, l.id === m.id ? 1 : 0]) });
+			if (m.v === this.mkv) return J({ ok: 1, v: this.mkv, now, same: 1, z: 1 });
+			return J({ ok: 1, v: this.mkv, now, z: 1, l: [...L.values()].filter((l) => l.end > now && seen(l)).sort((a, b) => b.n - a.n).map((l) => [l.n, l.it, l.c, l.p, l.end, l.id === m.id ? 1 : 0, l.z ? 1 : 0]) });
 		}
 		const key = "mu:" + m.id, U = (await st.get(key)) || { log: [], ops: [] };
-		if (m.k === "mine") return J({ ok: 1, now, live: [...L.values()].filter((l) => l.id === m.id).sort((a, b) => b.n - a.n).map((l) => ({ n: l.n, it: l.it, c: l.c, p: l.p, end: l.end })), log: U.log });
+		if (m.k === "mine") return J({ ok: 1, now, live: [...L.values()].filter((l) => l.id === m.id && seen(l)).sort((a, b) => b.n - a.n).map((l) => ({ n: l.n, it: l.it, c: l.c, p: l.p, end: l.end, z: l.z })), log: U.log.filter(seen) });
 		const old = U.ops.find((o) => o[0] === m.op);
 		if (old) return J(old[1]);
 		if (!m.has) return J({ ok: 0, e: "save" });
@@ -473,11 +476,11 @@ export class MyDurableObject extends DurableObject {
 		let r = { ok: 0, e: "bad" };
 		if (m.k === "sell") {
 			const c = int(m.c), p = int(m.p);
-			if (typeof m.it !== "string" || !MK_IT.test(m.it) || c < 1 || c > MK_STACK || p < 1 || p > MK_MAXP) r = { ok: 0, e: "bad" };
+			if (typeof m.it !== "string" || !MK_IT.test(m.it) || c < 1 || c > MK_STACK || p < 1 || p > (z ? MK_MAXZ : MK_MAXP)) r = { ok: 0, e: "bad" };
 			else if ([...L.values()].filter((l) => l.id === m.id).length >= MK_CAP) r = { ok: 0, e: "cap" };
 			else if ([...L.values()].filter((l) => l.end > now).length >= MK_ALL) r = { ok: 0, e: "full" };
 			else {
-				const l = { n: ++this.mseq, id: m.id, it: m.it, c, p, at: now, end: now + MK_LIFE };
+				const l = { n: ++this.mseq, id: m.id, it: m.it, c, p, at: now, end: now + MK_LIFE, ...(z ? { z } : {}) };
 				put.mseq = this.mseq;
 				put["ml:" + l.n] = l;
 				L.set(l.n, l);
@@ -487,7 +490,7 @@ export class MyDurableObject extends DurableObject {
 			const l = L.get(int(m.n)), c = int(m.c);
 			if (!l || l.end <= now) r = { ok: 0, e: "gone" };
 			else if (l.id === m.id) r = { ok: 0, e: "own" };
-			else if (c < 1 || m.p !== l.p) r = { ok: 0, e: "bad" };
+			else if (c < 1 || m.p !== l.p || z !== (l.z || 0)) r = { ok: 0, e: "bad" };
 			else if (c > l.c) r = { ok: 0, e: "less" };
 			else {
 				l.c -= c;
@@ -495,10 +498,10 @@ export class MyDurableObject extends DurableObject {
 				else { L.delete(l.n); del.push("ml:" + l.n); }
 				const sk = "mu:" + l.id, V = (await st.get(sk)) || { log: [], ops: [] };
 				const w = V.log.find((x) => x.k === "sale" && x.s === 2 && x.n === l.n); // 같은 매물이 나눠 팔리면 한 줄로 모은다
-				if (w) { w.c += c; w.at = now; } else V.log.unshift({ u: ++this.mseq, at: now, n: l.n, it: l.it, c, p: l.p, s: 2, k: "sale" });
+				if (w) { w.c += c; w.at = now; } else V.log.unshift({ u: ++this.mseq, at: now, n: l.n, it: l.it, c, p: l.p, z: l.z, s: 2, k: "sale" });
 				this.mkTrim(V);
 				put[sk] = V;
-				note({ n: l.n, it: l.it, c, p: l.p, s: 3, k: "buy" });
+				note({ n: l.n, it: l.it, c, p: l.p, z: l.z, s: 3, k: "buy" });
 				r = { ok: 1, it: l.it, c, g: 0 };
 			}
 		} else if (m.k === "cancel") {
@@ -507,16 +510,18 @@ export class MyDurableObject extends DurableObject {
 			else {
 				L.delete(l.n);
 				del.push("ml:" + l.n);
-				note({ n: l.n, it: l.it, c: l.c, p: l.p, s: 3, k: "cancel" });
+				note({ n: l.n, it: l.it, c: l.c, p: l.p, z: l.z, s: 3, k: "cancel" });
 				r = { ok: 1, it: l.it, c: l.c, g: 0 };
 			}
 		} else if (m.k === "claim") {
-			let g = 0;
-			for (const x of U.log) if (x.s === 2 && (!m.u || x.u === m.u) && g + x.c * x.p <= int(m.max)) { // max: 게임이 더 들 수 있는 골드 (한도를 넘으면 다음에)
-				g += x.c * x.p - Math.floor((x.c * x.p * MK_FEE) / 100);
+			const got = [0, 0], max = [int(m.max), int(m.maxz)]; // [골드, 젬] · max: 게임이 더 들 수 있는 양 (한도를 넘으면 다음에)
+			for (const x of U.log) {
+				const j = x.z ? 1 : 0, sum = x.c * x.p;
+				if (x.s !== 2 || !seen(x) || (m.u && x.u !== m.u) || got[j] + sum > max[j]) continue;
+				got[j] += sum - Math.floor((sum * MK_FEE) / 100);
 				x.s = 3;
 			}
-			r = g ? { ok: 1, g } : { ok: 0, e: "none" };
+			r = got[0] || got[1] ? { ok: 1, g: got[0], ...(got[1] ? { z: got[1] } : {}) } : { ok: 0, e: "none" };
 		}
 		if (Object.keys(put).length > 0 || del.length) this.mkv++;
 		U.ops = [[m.op, r], ...U.ops].slice(0, MK_OPS);
@@ -1466,7 +1471,7 @@ export default {
 			try {
 				const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok, op: write ? m.op : undefined }) }))).json();
 				if (!w || !w.ok) return J({ ok: 0, e: "auth" });
-				return await ns.get(ns.idFromName("market"), { locationHint: PLACE }).fetch(new Request("https://room/market-op", { method: "POST", body: JSON.stringify({ k, id: m.id, has: w.has, op: m.op, v: m.v, it: m.it, c: m.c, p: m.p, n: m.n, u: m.u, max: m.max }) }));
+				return await ns.get(ns.idFromName("market"), { locationHint: PLACE }).fetch(new Request("https://room/market-op", { method: "POST", body: JSON.stringify({ k, id: m.id, has: w.has, op: m.op, v: m.v, it: m.it, c: m.c, p: m.p, n: m.n, u: m.u, max: m.max, w: m.w, z: m.z, maxz: m.maxz }) }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
 			}
