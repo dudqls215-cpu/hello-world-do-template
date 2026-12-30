@@ -10,6 +10,7 @@
 // (v32, 12-28 사용자 "NPC한테 말을 걸어서 소환") 공유 보스를 사람이 부름: POST /api/boss/<지역>/summon → { ok, state }. 쓰러진 뒤 5분이 지나야 됨. GET ?v=2(새 게임)는 때가 돼도 저절로 나오지 않고 { ready, wait(남은 ms) } 를 알려 줌.
 //      ?v=2 없이 묻는 옛 게임(새로고침 전)에게는 예전처럼 저절로 나타남.
 // (v30, 12-27 사용자) 월드 보스가 더 자주: 베일리아 하루 1번 → 6시간 칸(한국 03·09·15·21시) · 에르딘 6시간 → 3시간 칸(한국 0시부터 3시간마다). 게임 v6.13 의 WBSLOT · FBSLOT 과 같은 값이라야 처치가 기록된다 → 둘을 같이 올릴 것
+// (v36, 12-31 사용자 "생활직업은 랭킹에 안들어가게") 전투력 순위에 생활직업을 안 받고, 이미 들어간 줄도 안 보여 줌
 // (v35, 12-30 사용자 "저장기록으로 채우고 접속할때마다 갱신 · 전투력순위표가 다 보이고 본인 순위도") POST /pow/list {id?,tok?} 순위표 모두 + 내 순위 · /pow/old, /pow/seed 는 개발자 계정만: 옛 저장을 읽고, 게임이 계산한 전투력을 넣음
 // (v34, 12-30 사용자 "시상대는 서버 전투력 순위 1,2,3위 캐릭터를 올려줘") 전투력 순위: POST /pow/top {} (로그인 없이) · /pow/put {id,tok,p 전투력,n 이름,c 캐릭터 칸,s 모습} — 로그인 계정만.
 //      → { ok, now, top: [[이름, 전투력, 모습]] 많아야 3 }. 계정마다 가장 센 캐릭터 하나. 같은 캐릭터가 다시 알리면 낮아져도 새 값. 개발자 계정(BD_DEV)은 안 넣음 (12-30 사용자: 순위표에 개발자 계정 캐릭터는 들어가면 안 됨)
@@ -114,6 +115,8 @@ function powLook(s) { // 모습: 정해진 이름과 숫자만 남김. 모양이
 	}
 	return { c: s.c, a: s.a, z: Math.round(s.z * 100) / 100, l };
 }
+const PW_LIFE = 26; // (v36) 모습의 jb 첫 칸 = 생활직업 (게임 JOB5.list 순서 +1. 게임 시험 ranking.mjs 가 맞는지 봄)
+const pwLife = (s) => s.c === "gd" || (s.l.jb || [])[0] === PW_LIFE; // (v36, 12-31 사용자 "생활직업은 랭킹에 안들어가게") 생활직업이거나 생활직업 모습이 섞인 줄
 const BD_DEV = "pixelia"; // 개발자 계정 아이디 (게임 DEV.id 와 같게)
 const BD_KEEP = 200; // 보관하는 글 수 (넘으면 오래된 글부터 지움)
 const BD_TI = 24, BD_TX = 300, BD_CM = 100, BD_CMN = 50; // 제목·본문·댓글 글자 수, 글 하나의 댓글 수
@@ -478,7 +481,7 @@ export class MyDurableObject extends DurableObject {
 	}
 	async powOp(m) {
 		const st = this.ctx.storage, now = Date.now();
-		if (!this.pwr) this.pwr = new Map([...(await st.list({ prefix: "pw:" }))].map(([k, v]) => [k.slice(3), v]));
+		if (!this.pwr) this.pwr = new Map([...(await st.list({ prefix: "pw:" }))].map(([k, v]) => [k.slice(3), v]).filter(([, v]) => !pwLife(v.s))); // 옛 생활직업 줄은 없는 셈 침: 다시 접속하거나 채우면 전투 캐릭터로 새로 적힘
 		const P = this.pwr, order = () => [...P].sort((a, b) => b[1].p - a[1].p || a[1].t - b[1].t); // 같으면 먼저 오른 사람이 위
 		const pub = (o) => J({ ...o, now, top: order().slice(0, 3).map(([, u]) => [u.n, u.p, u.s]) });
 		const day = Math.floor((now + KST) / DAY);
@@ -490,7 +493,7 @@ export class MyDurableObject extends DurableObject {
 			let n = 0;
 			for (const q of m.l) {
 				const s = q && powLook(q.s), u = q && P.get(q.id);
-				if (!s || typeof q.id !== "string" || !ACCT_ID.test(q.id) || q.id === BD_DEV || (u && !u.o) || !Number.isSafeInteger(q.p) || q.p < 1 || q.p > PW_MAX || typeof q.n !== "string" || !NAME.test(q.n) || !Number.isSafeInteger(q.c) || q.c < 0 || q.c > 99) continue;
+				if (!s || pwLife(s) || typeof q.id !== "string" || !ACCT_ID.test(q.id) || q.id === BD_DEV || (u && !u.o) || !Number.isSafeInteger(q.p) || q.p < 1 || q.p > PW_MAX || typeof q.n !== "string" || !NAME.test(q.n) || !Number.isSafeInteger(q.c) || q.c < 0 || q.c > 99) continue;
 				const N = { p: q.p, n: q.n, c: q.c, s, t: 0, o: 1 };
 				await st.put("pw:" + q.id, N);
 				P.set(q.id, N);
@@ -502,7 +505,7 @@ export class MyDurableObject extends DurableObject {
 		if (m.k !== "put") return pub({ ok: 1 });
 		if (m.id === BD_DEV) return pub({ ok: 1, dev: 1 });
 		const s = powLook(m.s), u = P.get(m.id);
-		if (!s || !Number.isSafeInteger(m.p) || m.p < 1 || m.p > PW_MAX || !NAME.test(m.n) || !Number.isSafeInteger(m.c) || m.c < 0 || m.c > 99) return J({ ok: 0, e: "bad" });
+		if (!s || pwLife(s) || !Number.isSafeInteger(m.p) || m.p < 1 || m.p > PW_MAX || !NAME.test(m.n) || !Number.isSafeInteger(m.c) || m.c < 0 || m.c > 99) return J({ ok: 0, e: "bad" });
 		if (u && (now - u.t < PW_GAP || (u.c !== m.c && u.p >= m.p))) return pub({ ok: 1, same: 1 });
 		const N = { p: m.p, n: m.n, c: m.c, s, t: now, d: day, b: !u ? 0 : u.d === day ? u.b || 0 : u.p }; // d · b = 오늘 처음 알리기 전(어제)의 전투력: 순위 변동에 씀
 		await st.put("pw:" + m.id, N);
