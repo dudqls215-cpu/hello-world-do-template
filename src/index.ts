@@ -10,6 +10,7 @@
 // (v32, 12-28 사용자 "NPC한테 말을 걸어서 소환") 공유 보스를 사람이 부름: POST /api/boss/<지역>/summon → { ok, state }. 쓰러진 뒤 5분이 지나야 됨. GET ?v=2(새 게임)는 때가 돼도 저절로 나오지 않고 { ready, wait(남은 ms) } 를 알려 줌.
 //      ?v=2 없이 묻는 옛 게임(새로고침 전)에게는 예전처럼 저절로 나타남.
 // (v30, 12-27 사용자) 월드 보스가 더 자주: 베일리아 하루 1번 → 6시간 칸(한국 03·09·15·21시) · 에르딘 6시간 → 3시간 칸(한국 0시부터 3시간마다). 게임 v6.13 의 WBSLOT · FBSLOT 과 같은 값이라야 처치가 기록된다 → 둘을 같이 올릴 것
+// (v35, 12-30 사용자 "저장기록으로 채우고 접속할때마다 갱신 · 전투력순위표가 다 보이고 본인 순위도") POST /pow/list {id?,tok?} 순위표 모두 + 내 순위 · /pow/old, /pow/seed 는 개발자 계정만: 옛 저장을 읽고, 게임이 계산한 전투력을 넣음
 // (v34, 12-30 사용자 "시상대는 서버 전투력 순위 1,2,3위 캐릭터를 올려줘") 전투력 순위: POST /pow/top {} (로그인 없이) · /pow/put {id,tok,p 전투력,n 이름,c 캐릭터 칸,s 모습} — 로그인 계정만.
 //      → { ok, now, top: [[이름, 전투력, 모습]] 많아야 3 }. 계정마다 가장 센 캐릭터 하나. 같은 캐릭터가 다시 알리면 낮아져도 새 값. 개발자 계정(BD_DEV)은 안 넣음 (12-30 사용자: 순위표에 개발자 계정 캐릭터는 들어가면 안 됨)
 //      모습 s = { c 직업, a 서 있는 동작, z 크기, l: { 알림 이름: 숫자들 } } = 게임이 같은 방 사람에게 보내는 모습 알림 그대로. 서버는 모양만 검사한다
@@ -98,7 +99,9 @@ const REF_CH = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // (v24) 추천인 코드 글
 const REF_RE = /^[A-Z0-9]{6}$/; // (v24) 추천인 코드 모양
 const ACCT_MAX = 60000; // (v9) 저장 한 덩어리의 최대 길이(글자)
 // (v13) 의뢰 게시판 [임시] 값
-const PW_MAX = 9999999, PW_KEEP = 100, PW_GAP = 20000; // (v34) 전투력 순위: 가장 큰 값 · 보관하는 사람 수 · 한 계정이 다시 쓰는 간격(ms) [임시]
+const PW_MAX = 9999999, PW_KEEP = 3000, PW_GAP = 20000; // (v34) 전투력 순위: 가장 큰 값 · 보관하는 사람 수 · 한 계정이 다시 쓰는 간격(ms) [임시]
+const PW_OLD = 8, PW_SEED = 40; // (v35) 옛 저장을 한 번에 읽는 계정 수 · 한 번에 채우는 사람 수 [임시]
+const PW_SAVE = "pixelrpg.chars.v5", PW_NICK = "pixelrpg.nick"; // (v35) 저장 덩어리 안의 캐릭터 · 닉네임 칸 (게임 SAVE2 · NICKK 와 같게)
 const PW_KEYS = ["look", "st", "sq", "sqs", "gq", "jb", "tt", "csa"]; // 모습 알림 이름
 function powLook(s) { // 모습: 정해진 이름과 숫자만 남김. 모양이 틀리면 null
 	if (!s || typeof s !== "object" || typeof s.c !== "string" || !/^[a-z0-9]{1,8}$/.test(s.c) || typeof s.a !== "string" || !/^[A-Za-z0-9_]{1,16}$/.test(s.a) || !(s.z >= 0.2 && s.z <= 6) || !s.l || typeof s.l !== "object") return null;
@@ -455,25 +458,64 @@ export class MyDurableObject extends DurableObject {
 		}
 		return this.ctx.blockConcurrencyWhile(() => this.powOp(m));
 	}
+	// (v35, 12-30 사용자 "저장기록으로 채우고") 계정 방: 옛 저장에서 캐릭터와 닉네임만 꺼냄(비밀번호·열쇠는 안 나감). 바깥에서는 못 부름 — /pow/old 가 개발자 계정을 확인한 뒤에만 부른다
+	async powOld(request) {
+		const m = await request.json(), l = [];
+		let at = typeof m.at === "string" ? m.at : "", n = 0;
+		for (const [k, u] of await this.ctx.storage.list({ prefix: "u:", limit: PW_OLD, ...(at ? { startAfter: at } : {}) })) {
+			at = k;
+			n++;
+			const id = k.slice(2);
+			if (id === BD_DEV || typeof u.data !== "string") continue;
+			try {
+				const d = JSON.parse(u.data);
+				if (typeof d[PW_SAVE] === "string") l.push([id, d[PW_SAVE], typeof d[PW_NICK] === "string" ? d[PW_NICK] : ""]);
+			} catch (e) {
+				/* 깨진 저장은 건너뜀 */
+			}
+		}
+		return J({ ok: 1, l, at: n < PW_OLD ? "" : at });
+	}
 	async powOp(m) {
 		const st = this.ctx.storage, now = Date.now();
 		if (!this.pwr) this.pwr = new Map([...(await st.list({ prefix: "pw:" }))].map(([k, v]) => [k.slice(3), v]));
 		const P = this.pwr, order = () => [...P].sort((a, b) => b[1].p - a[1].p || a[1].t - b[1].t); // 같으면 먼저 오른 사람이 위
 		const pub = (o) => J({ ...o, now, top: order().slice(0, 3).map(([, u]) => [u.n, u.p, u.s]) });
+		const day = Math.floor((now + KST) / DAY);
+		if (m.k === "list") { // (v35) 순위표: 모두 [이름, 전투력, 캐릭터, 레벨, 기본 직업, 전직, 차수, 어제 전투력(없으면 0)] + 물어본 사람이 몇 번째인지(-1 없음)
+			const L = order();
+			return pub({ ok: 1, l: L.map(([, u]) => [u.n, u.p, u.s.c, (u.s.l.st || [])[0] || 1, ...[0, 1, 2].map((q) => (u.s.l.jb || [])[q] || 0), u.d === day ? u.b || 0 : u.p]), me: m.id ? L.findIndex(([id]) => id === m.id) : -1 });
+		}
+		if (m.k === "seed") { // (v35) 옛 저장으로 채움: 직접 알린 적 있는 사람은 건드리지 않음 (o = 옛 저장에서 온 줄)
+			let n = 0;
+			for (const q of m.l) {
+				const s = q && powLook(q.s), u = q && P.get(q.id);
+				if (!s || typeof q.id !== "string" || !ACCT_ID.test(q.id) || q.id === BD_DEV || (u && !u.o) || !Number.isSafeInteger(q.p) || q.p < 1 || q.p > PW_MAX || typeof q.n !== "string" || !NAME.test(q.n) || !Number.isSafeInteger(q.c) || q.c < 0 || q.c > 99) continue;
+				const N = { p: q.p, n: q.n, c: q.c, s, t: 0, o: 1 };
+				await st.put("pw:" + q.id, N);
+				P.set(q.id, N);
+				n++;
+			}
+			await this.powTrim(P, order);
+			return pub({ ok: 1, n });
+		}
 		if (m.k !== "put") return pub({ ok: 1 });
 		if (m.id === BD_DEV) return pub({ ok: 1, dev: 1 });
 		const s = powLook(m.s), u = P.get(m.id);
 		if (!s || !Number.isSafeInteger(m.p) || m.p < 1 || m.p > PW_MAX || !NAME.test(m.n) || !Number.isSafeInteger(m.c) || m.c < 0 || m.c > 99) return J({ ok: 0, e: "bad" });
 		if (u && (now - u.t < PW_GAP || (u.c !== m.c && u.p >= m.p))) return pub({ ok: 1, same: 1 });
-		const N = { p: m.p, n: m.n, c: m.c, s, t: now };
+		const N = { p: m.p, n: m.n, c: m.c, s, t: now, d: day, b: !u ? 0 : u.d === day ? u.b || 0 : u.p }; // d · b = 오늘 처음 알리기 전(어제)의 전투력: 순위 변동에 씀
 		await st.put("pw:" + m.id, N);
 		P.set(m.id, N);
-		if (P.size > PW_KEEP) {
-			const last = order()[P.size - 1][0];
-			await st.delete("pw:" + last);
-			P.delete(last);
-		}
+		await this.powTrim(P, order);
 		return pub({ ok: 1 });
+	}
+	async powTrim(P, order) {
+		if (P.size <= PW_KEEP) return;
+		for (const [id] of order().slice(PW_KEEP)) {
+			await this.ctx.storage.delete("pw:" + id);
+			P.delete(id);
+		}
 	}
 	async snowTell(n) { // 로비가 아는 단계가 다르면 알림 (못 닿으면 다음 요청 때 다시)
 		const s = snStage(this.sn.T.tot);
@@ -747,6 +789,7 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname === "/market-op") return this.market(request); // (v29) 거래소
 		if (new URL(request.url).pathname === "/snow-op") return this.snow(request); // (v31) 마을 눈사람
 		if (new URL(request.url).pathname === "/pow-op") return this.pow(request); // (v34) 전투력 순위
+		if (new URL(request.url).pathname === "/pow-old") return this.powOld(request); // (v35) 옛 저장 읽기 (안에서만)
 		if (new URL(request.url).pathname === "/snow-tell") return this.snowHear(request);
 		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
 		if (new URL(request.url).pathname === "/refs") return this.refs(request); // (v24) 추천인
@@ -1547,23 +1590,29 @@ export default {
 		}
 		if (url.pathname.startsWith("/pow/")) { // (v34) 전투력 순위
 			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-			const pm = /^\/pow\/(top|put)$/.exec(url.pathname);
+			const pm = /^\/pow\/(top|put|list|old|seed)$/.exec(url.pathname);
 			if (request.method !== "POST" || !pm || !ns) return J({ ok: 0, e: "bad" }, 404);
 			let m = null;
 			try {
-				m = JSON.parse((await request.text()).slice(0, 4000));
+				m = JSON.parse((await request.text()).slice(0, pm[1] === "seed" ? 200000 : 4000));
 			} catch (e) {
 				return J({ ok: 0, e: "bad" });
 			}
 			if (!m || typeof m !== "object") return J({ ok: 0, e: "bad" });
-			const put = pm[1] === "put";
-			if (put && (typeof m.id !== "string" || !ACCT_ID.test(m.id) || typeof m.tok !== "string" || m.tok.length > 64)) return J({ ok: 0, e: "auth" });
+			const k = pm[1], put = k === "put", dev = k === "old" || k === "seed", who = put || dev || (k === "list" && !!m.tok); // (v35) list 는 로그인 없이도 되고, 로그인했으면 내 순위까지 · old/seed 는 개발자 계정만
+			if (dev && m.id !== BD_DEV) return J({ ok: 0, e: "auth" });
+			if (who && (typeof m.id !== "string" || !ACCT_ID.test(m.id) || typeof m.tok !== "string" || m.tok.length > 64)) return J({ ok: 0, e: "auth" });
 			try {
-				if (put) {
+				if (who) {
 					const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok }) }))).json();
 					if (!w || !w.ok) return J({ ok: 0, e: "auth" });
 				}
-				return await ns.get(ns.idFromName("pow"), { locationHint: PLACE }).fetch(new Request("https://room/pow-op", { method: "POST", body: JSON.stringify(put ? { k: "put", id: m.id, p: m.p, n: m.n, c: m.c, s: m.s } : { k: "top" }) }));
+				if (k === "old") {
+					if (typeof m.c !== "string" || m.c.length !== 1 || !ACCT_CH.includes(m.c)) return J({ ok: 0, e: "bad" });
+					return await ns.get(ns.idFromName("acct-" + m.c), { locationHint: PLACE }).fetch(new Request("https://room/pow-old", { method: "POST", body: JSON.stringify({ at: typeof m.at === "string" ? m.at.slice(0, 20) : "" }) }));
+				}
+				if (k === "seed" && (!Array.isArray(m.l) || m.l.length > PW_SEED)) return J({ ok: 0, e: "bad" });
+				return await ns.get(ns.idFromName("pow"), { locationHint: PLACE }).fetch(new Request("https://room/pow-op", { method: "POST", body: JSON.stringify(put ? { k: "put", id: m.id, p: m.p, n: m.n, c: m.c, s: m.s } : k === "seed" ? { k, l: m.l } : k === "list" ? { k, id: who ? m.id : "" } : { k: "top" }) }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
 			}
