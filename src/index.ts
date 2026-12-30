@@ -10,6 +10,9 @@
 // (v32, 12-28 사용자 "NPC한테 말을 걸어서 소환") 공유 보스를 사람이 부름: POST /api/boss/<지역>/summon → { ok, state }. 쓰러진 뒤 5분이 지나야 됨. GET ?v=2(새 게임)는 때가 돼도 저절로 나오지 않고 { ready, wait(남은 ms) } 를 알려 줌.
 //      ?v=2 없이 묻는 옛 게임(새로고침 전)에게는 예전처럼 저절로 나타남.
 // (v30, 12-27 사용자) 월드 보스가 더 자주: 베일리아 하루 1번 → 6시간 칸(한국 03·09·15·21시) · 에르딘 6시간 → 3시간 칸(한국 0시부터 3시간마다). 게임 v6.13 의 WBSLOT · FBSLOT 과 같은 값이라야 처치가 기록된다 → 둘을 같이 올릴 것
+// (v34, 12-30 사용자 "시상대는 서버 전투력 순위 1,2,3위 캐릭터를 올려줘") 전투력 순위: POST /pow/top {} (로그인 없이) · /pow/put {id,tok,p 전투력,n 이름,c 캐릭터 칸,s 모습} — 로그인 계정만.
+//      → { ok, now, top: [[이름, 전투력, 모습]] 많아야 3 }. 계정마다 가장 센 캐릭터 하나. 같은 캐릭터가 다시 알리면 낮아져도 새 값. 개발자 계정(BD_DEV)은 안 넣음 (12-30 사용자: 순위표에 개발자 계정 캐릭터는 들어가면 안 됨)
+//      모습 s = { c 직업, a 서 있는 동작, z 크기, l: { 알림 이름: 숫자들 } } = 게임이 같은 방 사람에게 보내는 모습 알림 그대로. 서버는 모양만 검사한다
 // (v31, 12-28 사용자) 마을 눈사람 기부: POST /snow/state {id,tok} · /snow/give {id,tok,op,c,n,a} — 로그인 계정만. 거래소처럼 눈송이를 먼저 빼고 op 를 적어 저장한 뒤에만 받고, 같은 op 는 다시 세지 않는다.
 //      → { ok, c: 받은 개수(남은 목표까지만), now, to, goals, tot, st: 단계, mine, rank, win: 10단계를 채운 순간의 내 순위(1~3) 또는 0, top: [[이름, 그림, 개수, 나 1|0]] }
 //      단계는 로비가 모두에게 { t:"snw", st, to, n: 단계를 올린 사람 } 으로 알리고 hi 에 snw: [단계, 끝나는 시각]
@@ -95,6 +98,19 @@ const REF_CH = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // (v24) 추천인 코드 글
 const REF_RE = /^[A-Z0-9]{6}$/; // (v24) 추천인 코드 모양
 const ACCT_MAX = 60000; // (v9) 저장 한 덩어리의 최대 길이(글자)
 // (v13) 의뢰 게시판 [임시] 값
+const PW_MAX = 9999999, PW_KEEP = 100, PW_GAP = 20000; // (v34) 전투력 순위: 가장 큰 값 · 보관하는 사람 수 · 한 계정이 다시 쓰는 간격(ms) [임시]
+const PW_KEYS = ["look", "st", "sq", "sqs", "gq", "jb", "tt", "csa"]; // 모습 알림 이름
+function powLook(s) { // 모습: 정해진 이름과 숫자만 남김. 모양이 틀리면 null
+	if (!s || typeof s !== "object" || typeof s.c !== "string" || !/^[a-z0-9]{1,8}$/.test(s.c) || typeof s.a !== "string" || !/^[A-Za-z0-9_]{1,16}$/.test(s.a) || !(s.z >= 0.2 && s.z <= 6) || !s.l || typeof s.l !== "object") return null;
+	const l = {};
+	for (const k of PW_KEYS) {
+		const v = s.l[k];
+		if (v === undefined) continue;
+		if (!Array.isArray(v) || v.length > 40 || !v.every((n) => typeof n === "number" && Number.isFinite(n) && Math.abs(n) <= 1e7)) return null;
+		l[k] = v;
+	}
+	return { c: s.c, a: s.a, z: Math.round(s.z * 100) / 100, l };
+}
 const BD_DEV = "pixelia"; // 개발자 계정 아이디 (게임 DEV.id 와 같게)
 const BD_KEEP = 200; // 보관하는 글 수 (넘으면 오래된 글부터 지움)
 const BD_TI = 24, BD_TX = 300, BD_CM = 100, BD_CMN = 50; // 제목·본문·댓글 글자 수, 글 하나의 댓글 수
@@ -429,6 +445,36 @@ export class MyDurableObject extends DurableObject {
 		await this.snowTell("");
 		return pub({ ok: 1 });
 	}
+	// (v34) 전투력 순위 방(pow): "pw:<아이디>" = { p 전투력, n 이름, c 캐릭터 칸, s 모습, t 시각 }. PW_KEEP 명까지만 보관
+	async pow(request) {
+		let m = null;
+		try {
+			m = JSON.parse(await request.text());
+		} catch (e) {
+			return J({ ok: 0, e: "bad" });
+		}
+		return this.ctx.blockConcurrencyWhile(() => this.powOp(m));
+	}
+	async powOp(m) {
+		const st = this.ctx.storage, now = Date.now();
+		if (!this.pwr) this.pwr = new Map([...(await st.list({ prefix: "pw:" }))].map(([k, v]) => [k.slice(3), v]));
+		const P = this.pwr, order = () => [...P].sort((a, b) => b[1].p - a[1].p || a[1].t - b[1].t); // 같으면 먼저 오른 사람이 위
+		const pub = (o) => J({ ...o, now, top: order().slice(0, 3).map(([, u]) => [u.n, u.p, u.s]) });
+		if (m.k !== "put") return pub({ ok: 1 });
+		if (m.id === BD_DEV) return pub({ ok: 1, dev: 1 });
+		const s = powLook(m.s), u = P.get(m.id);
+		if (!s || !Number.isSafeInteger(m.p) || m.p < 1 || m.p > PW_MAX || !NAME.test(m.n) || !Number.isSafeInteger(m.c) || m.c < 0 || m.c > 99) return J({ ok: 0, e: "bad" });
+		if (u && (now - u.t < PW_GAP || (u.c !== m.c && u.p >= m.p))) return pub({ ok: 1, same: 1 });
+		const N = { p: m.p, n: m.n, c: m.c, s, t: now };
+		await st.put("pw:" + m.id, N);
+		P.set(m.id, N);
+		if (P.size > PW_KEEP) {
+			const last = order()[P.size - 1][0];
+			await st.delete("pw:" + last);
+			P.delete(last);
+		}
+		return pub({ ok: 1 });
+	}
 	async snowTell(n) { // 로비가 아는 단계가 다르면 알림 (못 닿으면 다음 요청 때 다시)
 		const s = snStage(this.sn.T.tot);
 		if (this.snTold === s) return;
@@ -700,6 +746,7 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname === "/board-op") return this.board(request); // (v13)
 		if (new URL(request.url).pathname === "/market-op") return this.market(request); // (v29) 거래소
 		if (new URL(request.url).pathname === "/snow-op") return this.snow(request); // (v31) 마을 눈사람
+		if (new URL(request.url).pathname === "/pow-op") return this.pow(request); // (v34) 전투력 순위
 		if (new URL(request.url).pathname === "/snow-tell") return this.snowHear(request);
 		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
 		if (new URL(request.url).pathname === "/refs") return this.refs(request); // (v24) 추천인
@@ -1494,6 +1541,29 @@ export default {
 				const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok, op: give ? m.op : undefined }) }))).json();
 				if (!w || !w.ok) return J({ ok: 0, e: "auth" });
 				return await ns.get(ns.idFromName("snow"), { locationHint: PLACE }).fetch(new Request("https://room/snow-op", { method: "POST", body: JSON.stringify({ k: sm[1], id: m.id, has: w.has, op: m.op, c: m.c, n: m.n, a: m.a }) }));
+			} catch (e) {
+				return J({ ok: 0, e: "server" }, 500);
+			}
+		}
+		if (url.pathname.startsWith("/pow/")) { // (v34) 전투력 순위
+			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+			const pm = /^\/pow\/(top|put)$/.exec(url.pathname);
+			if (request.method !== "POST" || !pm || !ns) return J({ ok: 0, e: "bad" }, 404);
+			let m = null;
+			try {
+				m = JSON.parse((await request.text()).slice(0, 4000));
+			} catch (e) {
+				return J({ ok: 0, e: "bad" });
+			}
+			if (!m || typeof m !== "object") return J({ ok: 0, e: "bad" });
+			const put = pm[1] === "put";
+			if (put && (typeof m.id !== "string" || !ACCT_ID.test(m.id) || typeof m.tok !== "string" || m.tok.length > 64)) return J({ ok: 0, e: "auth" });
+			try {
+				if (put) {
+					const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok }) }))).json();
+					if (!w || !w.ok) return J({ ok: 0, e: "auth" });
+				}
+				return await ns.get(ns.idFromName("pow"), { locationHint: PLACE }).fetch(new Request("https://room/pow-op", { method: "POST", body: JSON.stringify(put ? { k: "put", id: m.id, p: m.p, n: m.n, c: m.c, s: m.s } : { k: "top" }) }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
 			}
