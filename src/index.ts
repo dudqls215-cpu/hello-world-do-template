@@ -131,7 +131,11 @@ const MK_FEE = 5, MK_CAP = 6, MK_LIFE = 86400000, MK_MAXP = 9999999, MK_STACK = 
 const MK_MAXZ = 99999; // (v33) 젬으로 팔 때 개당 최고가 [임시]
 const MK_OP = /^[a-z0-9]{12,24}$/, MK_IT = /^[a-z0-9_]{1,40}$/;
 // (v31, 12-28 사용자) 마을 눈사람 [임시] 값: 단계마다 필요한 마을 누적 눈송이 · 끝나는 시각(1월 7일 24시 KST) · 한 번에 최대 개수. 게임은 이 숫자를 받아서 보여 줌
-const SN_GOAL = [500, 1500, 3500, 7000, 10000, 15000, 20000, 27000, 35000, 50000], SN_TO = Date.UTC(2027, 0, 7, 15), SN_MAX = 9999, SN_OPS = 12;
+const SN_GOAL = [500, 1500, 3500, 7000, 10000, 15000, 20000, 27000, 35000, 50000], SN_TO = Date.UTC(2026, 11, 31, 10), SN_MAX = 9999, SN_OPS = 12;
+// (v39, 12-31 사용자) 새해 마을 축복: POST /ny/state {id,tok} · /ny/give {id,tok,op,c,n,a} — 복주머니를 교환하거나 기부한 만큼 기여도. 게임이 먼저 쓰고 나중에 알리므로 돌려주는 일이 없음(다 차도 순위는 계속 셈). 같은 op 는 한 번만
+//      단계는 로비가 모두에게 { t:"ny", st, to, n: 단계를 올린 사람 } 으로 알리고 hi 에 ny: [단계, 끝나는 시각]
+const NY_GOAL = [500, 1500, 3500, 7000, 10000, 15000, 20000, 27000, 35000, 50000], NY_FROM = Date.UTC(2026, 11, 31, 15), NY_TO = Date.UTC(2027, 0, 21, 15), NY_LATE = 864e5, NY_MAX = 9999, NY_OPS = 12; // NY_LATE = 끝나기 전에 쓴 것이 늦게 닿아도 받아 주는 시간
+const nyStage = (t) => NY_GOAL.filter((g) => t >= g).length;
 const snStage = (t) => SN_GOAL.filter((g) => t >= g).length;
 const ADMIN_FAILS = 5; // (v10) 관리자 키를 이만큼 틀리면
 const ADMIN_LOCK = 600000; // (v10) 이만큼(ms) 관리자 기능을 쉰다
@@ -453,6 +457,67 @@ export class MyDurableObject extends DurableObject {
 		}
 		await this.snowTell("");
 		return pub({ ok: 1 });
+	}
+	// (v39) 새해 마을 축복 방(ny27): "ny:T" = { tot, at: [단계마다 채운 시각] } · "nu:<아이디>" = { c 기여도, n 이름, a 그림, t 마지막 시각, ops: [[op, 받은 개수]] }
+	async ny(request) {
+		let m = null;
+		try {
+			m = JSON.parse(await request.text());
+		} catch (e) {
+			return J({ ok: 0, e: "bad" });
+		}
+		return this.ctx.blockConcurrencyWhile(() => this.nyOp(m));
+	}
+	async nyOp(m) {
+		const st = this.ctx.storage, now = Date.now();
+		if (!this.nyd) this.nyd = { T: (await st.get("ny:T")) || { tot: 0, at: [] }, P: new Map([...(await st.list({ prefix: "nu:" }))].map(([k, v]) => [k.slice(3), v])) };
+		const { T, P } = this.nyd;
+		const pub = (o) => {
+			const L = [...P].filter(([, u]) => u.c > 0).sort((a, b) => b[1].c - a[1].c || a[1].t - b[1].t), i = L.findIndex(([id]) => id === m.id); // 같으면 먼저 채운 사람이 위
+			return J({ ...o, now, to: NY_TO, goals: NY_GOAL, tot: T.tot, st: nyStage(T.tot), mine: i < 0 ? 0 : L[i][1].c, rank: i + 1, top: L.slice(0, 3).map(([id, u]) => [u.n, u.a, u.c, id === m.id ? 1 : 0]) });
+		};
+		if (m.k !== "give") {
+			await this.nyTell("");
+			return pub({ ok: 1 });
+		}
+		const u = P.get(m.id) || { c: 0, n: "", a: "", t: 0, ops: [] }, old = u.ops.find((o) => o[0] === m.op);
+		if (old) return pub({ ok: 1, c: old[1] });
+		if (!m.has) return J({ ok: 0, e: "save" });
+		if (!Number.isSafeInteger(m.c) || m.c < 1 || m.c > NY_MAX) return J({ ok: 0, e: "bad" });
+		if (now < NY_FROM || now >= NY_TO + NY_LATE) return pub({ ok: 0, e: "end" });
+		const was = nyStage(T.tot), U = { c: u.c + m.c, n: NAME.test(m.n) ? m.n : u.n || "모험가", a: /^[a-z0-9_]{1,24}$/.test(m.a) ? m.a : u.a, t: now, ops: [[m.op, m.c], ...u.ops].slice(0, NY_OPS) }, N = { tot: T.tot + m.c, at: T.at.slice() };
+		for (let i = was; i < nyStage(N.tot); i++) N.at[i] = now;
+		P.set(m.id, U);
+		try {
+			await st.put({ "ny:T": N, ["nu:" + m.id]: U }); // 한꺼번에
+		} catch (e) {
+			this.nyd = null; // 저장이 안 됐으면 다음에 저장된 것부터 다시 읽음
+			throw e;
+		}
+		Object.assign(T, N);
+		await this.nyTell(nyStage(T.tot) > was ? U.n : "");
+		return pub({ ok: 1, c: m.c });
+	}
+	async nyTell(n) { // 로비가 아는 단계가 다르면 알림 (못 닿으면 다음 요청 때 다시)
+		const s = nyStage(this.nyd.T.tot);
+		if (this.nyTold === s) return;
+		try {
+			const ns = this.env.MY_DURABLE_OBJECT;
+			await ns.get(ns.idFromName(ROOMS + "lobby"), { locationHint: PLACE }).fetch(new Request("https://room/ny-tell", { method: "POST", body: JSON.stringify({ st: s, n }) }));
+			this.nyTold = s;
+		} catch (e) {
+			// next time
+		}
+	}
+	async nyHear(request) { // 로비: 단계를 기억하고 바뀌었으면 모두에게
+		const m = await request.json();
+		if (this.nyw === undefined) this.nyw = (await this.ctx.storage.get("nyw1")) || 0;
+		if (this.nyw !== m.st) {
+			this.nyw = m.st;
+			await this.ctx.storage.put("nyw1", m.st);
+			this.tell(0, JSON.stringify({ t: "ny", st: m.st, to: NY_TO, n: m.n }));
+		}
+		return J({ ok: 1 });
 	}
 	// (v34) 전투력 순위 방(pow): "pw:<아이디>" = { p 전투력, n 이름, c 캐릭터 칸, s 모습, t 시각 }. PW_KEEP 명까지만 보관
 	async pow(request) {
@@ -818,6 +883,8 @@ export class MyDurableObject extends DurableObject {
 		if (new URL(request.url).pathname === "/snow-op") return this.snow(request); // (v31) 마을 눈사람
 		if (new URL(request.url).pathname === "/pow-op") return this.pow(request); // (v34) 전투력 순위
 		if (new URL(request.url).pathname === "/pow-old") return this.powOld(request); // (v35) 옛 저장 읽기 (안에서만)
+		if (new URL(request.url).pathname === "/ny-op") return this.ny(request); // (v39) 새해 마을 축복
+		if (new URL(request.url).pathname === "/ny-tell") return this.nyHear(request);
 		if (new URL(request.url).pathname === "/snow-tell") return this.snowHear(request);
 		if (new URL(request.url).pathname === "/boss5") return this.boss5(request); // (v18)
 		if (new URL(request.url).pathname === "/refs") return this.refs(request); // (v24) 추천인
@@ -871,7 +938,8 @@ export class MyDurableObject extends DurableObject {
 			if (this.fbk === undefined) this.fbk = (await this.ctx.storage.get("fbk1")) || 0; // (v15) 에르딘을 잡은 3시간 칸 번호
 			if (this.xsb === undefined) this.xsb = (await this.ctx.storage.get("xsb1")) || null; // (v20) 산타 버프 [끝 시각, 잡은 사람]
 			if (this.snw === undefined) this.snw = (await this.ctx.storage.get("snw1")) || 0; // (v31) 마을 눈사람 단계
-			server.send(JSON.stringify({ t: "hi", id, lobby: 1, snw: [this.snw, SN_TO], v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk, xsb: this.xsb ? [this.xsb[0], this.xsb[1]] : null })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 6시간 칸 번호
+			if (this.nyw === undefined) this.nyw = (await this.ctx.storage.get("nyw1")) || 0; // (v39) 새해 마을 축복 단계
+			server.send(JSON.stringify({ t: "hi", id, lobby: 1, snw: [this.snw, SN_TO], ny: [this.nyw, NY_TO], v: 9, wb: [ww.T, ww.on, WB_LEN], wbk: this.wbk, fbk: this.fbk, xsb: this.xsb ? [this.xsb[0], this.xsb[1]] : null })); // (v11) 월드 보스 시간: [시작 시각, 지금 하는 중?, 길이] · (v12) wbk: 여제를 잡은 6시간 칸 번호
 			return new Response(null, { status: 101, webSocket: client });
 		}
 		const who = [];
@@ -1609,9 +1677,9 @@ export default {
 				return J({ ok: 0, e: "server" }, 500);
 			}
 		}
-		if (url.pathname.startsWith("/snow/")) { // (v31) 마을 눈사람 기부
+		if (url.pathname.startsWith("/snow/") || url.pathname.startsWith("/ny/")) { // (v31) 마을 눈사람 기부 · (v39) 새해 마을 축복
 			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-			const sm = /^\/snow\/(state|give)$/.exec(url.pathname);
+			const sm = /^\/(?:snow|ny)\/(state|give)$/.exec(url.pathname), ny = url.pathname.startsWith("/ny/");
 			if (request.method !== "POST" || !sm || !ns) return J({ ok: 0, e: "bad" }, 404);
 			let m = null;
 			try {
@@ -1626,7 +1694,7 @@ export default {
 			try {
 				const w = await (await ns.get(ns.idFromName("acct-" + m.id[0]), { locationHint: PLACE }).fetch(new Request("https://room/acct/who", { method: "POST", body: JSON.stringify({ id: m.id, tok: m.tok, op: give ? m.op : undefined }) }))).json();
 				if (!w || !w.ok) return J({ ok: 0, e: "auth" });
-				return await ns.get(ns.idFromName("snow"), { locationHint: PLACE }).fetch(new Request("https://room/snow-op", { method: "POST", body: JSON.stringify({ k: sm[1], id: m.id, has: w.has, op: m.op, c: m.c, n: m.n, a: m.a }) }));
+				return await ns.get(ns.idFromName(ny ? "ny27" : "snow"), { locationHint: PLACE }).fetch(new Request(ny ? "https://room/ny-op" : "https://room/snow-op", { method: "POST", body: JSON.stringify({ k: sm[1], id: m.id, has: w.has, op: m.op, c: m.c, n: m.n, a: m.a }) }));
 			} catch (e) {
 				return J({ ok: 0, e: "server" }, 500);
 			}
