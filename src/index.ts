@@ -3,6 +3,7 @@
 // (v25, 12-21 렉 줄이기) ?b=1 로 들어온 게임에게 소식을 0.05초씩 묶어 배열로 보냄(걷기 상태는 최신 것만) · hi 에 bt:1 · 몬스터 상태 묶음 이벤트 'mm'(숫자 168개·1400자까지) · 마을(train-2) 정원 24 [임시]
 // (v20) 크리스마스 산타 처치: 로비 { t: "xsk" } → 서버 전체 경험치 +50% 1시간, 모두에게 { t: "xsk", u: 끝 시각, n: 잡은 사람 } · hi 에 xsb
 // (v26, 12-22) 골렘·세계수 리젠: 처치 5분 뒤 확정
+// (v38) 로비 { t: "mc" } → { t: "mc", m: { 맵: 사람 수 }, n: 접속한 사람 수 } — 개발자 전용 '탐험가' 지도 창. 맵은 자기소개 "me" 의 w 에서 기억
 // (v23) 로비 { t: "oc" } → { t: "oc", n: 지금 접속한 플레이어 수 } (게임은 개발자 계정만 보여 줌)
 // (v22) 몬스터 죽은 시각 기억 → 들어온 사람에게 { t:"mst" } 표, 방이 비어도 5분 기억
 // (v21) 지역 맵 몬스터 체력·처치를 서버가 센다: 이벤트 mr·md·mhs → { t:"ms" } (아래 mobMsg·mobHit)
@@ -94,6 +95,7 @@ const PLACE = "apac-ne"; // (v6.2) 새 방을 둘 곳: 동북아시아(일본·�
 const CLASS = /^[a-z]{2}$/; // 직업 이름은 영문 소문자 두 글자면 받는다. 어떤 직업이 있는지는 게임이 안다 — 직업이 늘어도 서버를 바꿀 필요가 없다
 const CODE = /^[a-z0-9]{8}$/; // (v4) 사람 번호: 게임이 기기마다 한 번 만든 영문 소문자·숫자 8자
 const NAME = /^[가-힣a-zA-Z0-9]{1,12}$/; // (v4) 닉네임: 한글·영문·숫자 12자까지
+const MAPNO = /^([A-Za-z0-9_]{1,24})-[1-9]$/; // (v38) 맵별 인원을 셀 때만: 지역 맵 이름은 대문자가 있고 길어서 WHERE 에 안 맞음
 const WHERE = /^[a-z0-9]{1,8}-[1-9]$/; // (v4) 어디 있는지: 장소 이름-방 번호 (예: lab-3)
 const ACCT_ID = /^[a-z0-9]{4,12}$/; // (v9) 계정 아이디
 const OLD_SAVE = '"pixelrpg.chars.v2":"'; // (v17) 옛 캐릭터 저장이 들어 있는 표시 (값이 글자일 때만)
@@ -986,6 +988,8 @@ export class MyDurableObject extends DurableObject {
 		}
 		if (m.t === "me") {
 			if (typeof m.u !== "string" || !CODE.test(m.u) || typeof m.n !== "string" || !NAME.test(m.n)) return;
+			const pl = typeof m.w === "string" ? MAPNO.exec(m.w) : null; // (v38) 아래 WHERE 에 안 맞아 자기소개가 안 받아져도 있는 맵은 기억
+			if (pl && at.mp !== pl[1]) { at.mp = pl[1]; ws.serializeAttachment(at); }
 			if (typeof m.c !== "string" || !CLASS.test(m.c) || typeof m.w !== "string" || !WHERE.test(m.w)) return;
 			at.u = m.u;
 			at.nm = m.n;
@@ -1003,6 +1007,19 @@ export class MyDurableObject extends DurableObject {
 				if (a && a.lobby) n++;
 			}
 			try { ws.send(JSON.stringify({ t: "oc", n })); } catch (e) { /* closing */ }
+			return;
+		}
+		if (m.t === "mc") { // (v38, 12-31 사용자 "각 맵마다 몇명이 있는지도 알수있어") 맵마다 지금 있는 사람 수. n = 로비 전체 (게임은 개발자 전용 캐릭터 '탐험가'만 묻고 보여 준다)
+			const c = {};
+			let n = 0;
+			for (const o of this.ctx.getWebSockets()) {
+				if (this.gone && this.gone.has(o)) continue;
+				const a = o === ws ? at : o.deserializeAttachment();
+				if (!a || !a.lobby) continue;
+				n++;
+				if (a.mp) c[a.mp] = (Object.hasOwn(c, a.mp) ? c[a.mp] : 0) + 1;
+			}
+			try { ws.send(JSON.stringify({ t: "mc", m: c, n })); } catch (e) { /* closing */ }
 			return;
 		}
 		ws.serializeAttachment(at);
