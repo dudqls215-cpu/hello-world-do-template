@@ -39,6 +39,7 @@
 // (v9) 계정: POST https://<서버 주소>/acct/signup · login · load · save · logout (본문은 JSON 글). 아이디(영문 소문자·숫자 4~12자)와 비밀번호(4~32자).
 //      비밀번호는 저장하지 않는다 — 소금(salt)을 섞어 여러 번 해시한 값만 둔다. 로그인하면 열쇠(tok)를 주고, 그 뒤로는 열쇠로 저장을 읽고 쓴다(기기 5대까지).
 //      저장은 글 한 덩어리(6만 자까지)와 판 번호(rev). 내가 아는 판 번호가 서버와 다르면(다른 기기가 먼저 저장) 덮어쓰지 않고 서버의 것을 돌려준다.
+// (v37, 12-31 사용자) 비밀번호 변경: POST /acct/pw {id,tok,pw: 지금 비밀번호,np: 새 비밀번호} → { ok } · 틀리면 e:'wrong'(다섯 번이면 1분 쉼 e:'wait'). 바꾼 기기 말고는 모두 로그아웃된다.
 // (v27, 12-23 사용자) 출석·주간 플레이타임: POST /acct/att {id,tok,op} → { ok, n: 도장 수(누적), st: 1|0 (오늘 찍었나), d: 오늘(KST 날짜 번호), wk: 주 번호(월요일 0시 KST), ms: 이번 주 플레이 초, c: 받은 칸(비트), left: 자정까지 초 }
 //      op: "get" 읽기 · "stamp" 오늘 도장 · "ping" { s: 지난번 뒤로 조작한 초 } · "claim" { k: 0~3 } 주간 칸 받기. 날짜·시간은 모두 서버 시계라 기기 날짜를 바꿔도 소용없다.
 //      계정은 방과 다른 Durable Object(acct-<아이디 첫 글자>)의 저장소에 둔다 — 방 이름(ROOMS)을 바꿔도 계정은 남는다.
@@ -775,6 +776,28 @@ export class MyDurableObject extends DurableObject {
 			u.at = now;
 			await st.put(key, u);
 			return J({ ok: 1, rev: u.rev });
+		}
+		if (path === "/acct/pw") { // (v37, 12-31 사용자) 비밀번호 변경: 지금 비밀번호가 맞을 때만. 이 기기만 로그인된 채로 두고 다른 기기는 로그아웃
+			if (u.lock > now) return J({ ok: 0, e: "wait", s: Math.ceil((u.lock - now) / 1000) });
+			if (typeof m.np !== "string" || m.np.length < 4 || m.np.length > 32) return J({ ok: 0, e: "pw" });
+			const was = u.h, h = await sha(m.tok), good = typeof m.pw === "string" && m.pw.length <= 32 && (await pwHash(m.pw, u.salt)) === was, salt = rand(16), nh = await pwHash(m.np, salt);
+			u = await st.get(key); // 해시를 셈하는 동안 온 저장을 옛 것으로 덮지 않게 다시 읽는다
+			if (!u || !u.toks.includes(h)) return J({ ok: 0, e: "auth" });
+			if (!good || u.h !== was) {
+				u.fail = (u.fail || 0) + 1;
+				if (u.fail >= 5) {
+					u.fail = 0;
+					u.lock = now + 60000; // 로그인과 같이 다섯 번 틀리면 1분 쉰다
+				}
+				await st.put(key, u);
+				return J({ ok: 0, e: "wrong" });
+			}
+			u.salt = salt;
+			u.h = nh;
+			u.toks = [h];
+			u.fail = 0;
+			await st.put(key, u);
+			return J({ ok: 1 });
 		}
 		if (path === "/acct/logout") {
 			const h = await sha(m.tok);
@@ -1668,7 +1691,7 @@ export default {
 		}
 		if (url.pathname.startsWith("/acct/")) { // (v9) 계정
 			if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-			if (request.method !== "POST" || !/^\/acct\/(signup|login|load|save|logout|ref|att)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
+			if (request.method !== "POST" || !/^\/acct\/(signup|login|load|save|logout|ref|att|pw)$/.test(url.pathname)) return J({ ok: 0, e: "bad" }, 404);
 			if (!ns) return J({ ok: 0, e: "server" }, 500);
 			const body = (await request.text()).slice(0, ACCT_MAX + 2000);
 			const idm = /"id"\s*:\s*"([a-z0-9]{4,12})"/.exec(body);
