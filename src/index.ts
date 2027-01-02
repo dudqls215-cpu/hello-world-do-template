@@ -92,6 +92,10 @@ const CHAT_MAX = 40; // (v6) 채팅 글자 수
 const CHAT_GAP = 800; // (v6) 한 사람의 채팅 사이 최소 간격(ms)
 const ROOMS = "v8-"; // (v6.2) 방 이름 앞에 붙는 말: 바꾸면 방이 새로 만들어진다 (v6-: apac 지정 → 싱가포르, v7-: 지정 없이 → 역시 싱가포르)
 const PLACE = "apac-ne"; // (v6.2) 새 방을 둘 곳: 동북아시아(일본·한국). 2026년 6월에 생긴 좁은 지정 — 최선을 다할 뿐 보장은 아니다
+// (v40, 1-2 사용자 "아레나 580~600ms 지연 … 더 줄일수는없나?") 아레나 방(raid-[aq]…)은 결투마다 새로 생긴다. KT 는 입구가 미국 서부(LAX)로 잡혀 동북아시아 방까지 태평양을 한 번 더 건넌다
+//      → 처음 들어온 사람의 입구가 미국 서부면 방도 거기에 둔다. 다른 통신사와 만나도 지금보다 늦어지지 않는다. 나머지는 그대로 동북아시아
+const ARENA = /^raid-[aq][a-z0-9]{7}$/, WEST = new Set(["LAX", "SJC", "SEA", "PDX", "SAN", "SMF"]);
+const placeOf = (room, colo) => (ARENA.test(room) && WEST.has(colo) ? "wnam" : PLACE);
 const CLASS = /^[a-z]{2}$/; // 직업 이름은 영문 소문자 두 글자면 받는다. 어떤 직업이 있는지는 게임이 안다 — 직업이 늘어도 서버를 바꿀 필요가 없다
 const CODE = /^[a-z0-9]{8}$/; // (v4) 사람 번호: 게임이 기기마다 한 번 만든 영문 소문자·숫자 8자
 const NAME = /^[가-힣a-zA-Z0-9]{1,12}$/; // (v4) 닉네임: 한글·영문·숫자 12자까지
@@ -1791,6 +1795,6 @@ export default {
 		if (!m) return new Response("pixel rpg room server: ok (v9) · edge " + ((request.cf && request.cf.colo) || "?") + " · admin v10", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
 		if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") return new Response("websocket only", { status: 426 });
 		if (!ns) return new Response("no durable object binding", { status: 500 });
-		return ns.get(ns.idFromName(ROOMS + m[1]), { locationHint: PLACE }).fetch(request); // (v6.2) 새 이름의 방: 처음 만들 땐 동북아시아에
+		return ns.get(ns.idFromName(ROOMS + m[1]), { locationHint: placeOf(m[1], request.cf && request.cf.colo) }).fetch(request); // (v6.2) 새 이름의 방: 처음 만들 땐 동북아시아에
 	},
 };
